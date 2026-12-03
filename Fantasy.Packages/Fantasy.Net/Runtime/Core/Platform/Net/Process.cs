@@ -76,6 +76,19 @@ public sealed class Process
     }
 
     /// <summary>
+    /// Gets the root scene registered in this process under the given scene config id.
+    /// A root scene is registered before its OnCreateScene event is dispatched, so a scene
+    /// whose creation has not completed yet is returned as well. Read-only.
+    /// </summary>
+    /// <param name="sceneConfigId">The id of the scene config the scene was created from.</param>
+    /// <param name="scene">The registered scene, or null when no scene is registered under the id.</param>
+    /// <returns>True when a scene is registered under the id.</returns>
+    public bool TryGetRegisteredScene(uint sceneConfigId, out Scene scene)
+    {
+        return TryGetSceneToProcess(sceneConfigId, out scene);
+    }
+
+    /// <summary>
     /// 关闭
     /// </summary>
     public async FCloseTask Close()
