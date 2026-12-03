@@ -77,8 +77,13 @@ public sealed class Process
 
     /// <summary>
     /// Gets the root scene registered in this process under the given scene config id.
-    /// A root scene is registered before its OnCreateScene event is dispatched, so a scene
-    /// whose creation has not completed yet is returned as well. Read-only.
+    /// Only the lookup itself is read-only: it is safe to call from any thread and never changes the table.
+    /// The returned scene is a live object owned by its own thread; read or change it only on that thread,
+    /// for example through <c>scene.ThreadSynchronizationContext.Post</c>.
+    /// A root scene is registered once its networks are created and just before its OnCreateScene event is
+    /// dispatched, and stays registered until its disposal completes. So a scene whose OnCreateScene event has
+    /// not run yet or is still running, and a scene that is closing, are returned as well; callers that depend
+    /// on the creation or closing order must ensure it themselves.
     /// </summary>
     /// <param name="sceneConfigId">The id of the scene config the scene was created from.</param>
     /// <param name="scene">The registered scene, or null when no scene is registered under the id.</param>
