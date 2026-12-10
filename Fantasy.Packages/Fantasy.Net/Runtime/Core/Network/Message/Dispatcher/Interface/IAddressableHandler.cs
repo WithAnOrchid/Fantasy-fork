@@ -48,23 +48,23 @@ public abstract class Addressable<TEntity, TMessage> : IAddressMessageHandler wh
             return;
         }
 
+        uint errorCode = 0;
         try
         {
             await Run(tEntity, tAddressMessage);
         }
         catch (Exception e)
         {
-            if (entity is not Scene scene)
-            {
-                scene = entity.Scene;
-            }
-                
-            Log.Error($"SceneConfigId:{session.Scene.SceneConfigId} ProcessConfigId:{scene.Process.Id} SceneType:{scene.SceneType} EntityId {tEntity.Id} : Error {e}");
+            errorCode = InnerErrorCode.ErrRpcFail;
+            var scene = entity as Scene ?? entity?.Scene;
+            Log.Error($"SceneConfigId:{session?.Scene?.SceneConfigId} ProcessConfigId:{scene?.Process?.Id} SceneType:{scene?.SceneType} EntityId {tEntity?.Id} : Error {e}");
         }
         finally
         {
             tAddressMessage.Dispose();
-            session.Send(MessageObjectPool<AddressResponse>.Rent(), rpcId);
+            var addressResponse = MessageObjectPool<AddressResponse>.Rent();
+            addressResponse.ErrorCode = errorCode;
+            session.Send(addressResponse, rpcId);
         }
     }
 
@@ -141,17 +141,13 @@ public abstract class AddressableRPC<TEntity, TAddressRequest, TAddressResponse>
         }
         catch (Exception e)
         {
-            if (entity is not Scene scene)
-            {
-                scene = entity.Scene;
-            }
-
-            Log.Error($"SceneConfigId:{session.Scene.SceneConfigId} ProcessConfigId:{scene.Process.Id} SceneType:{scene.SceneType} EntityId {tEntity.Id} : Error {e}");
-            
             if (!isReply)
             {
                 response.ErrorCode = InnerErrorCode.ErrRpcFail;
             }
+
+            var scene = entity as Scene ?? entity?.Scene;
+            Log.Error($"SceneConfigId:{session?.Scene?.SceneConfigId} ProcessConfigId:{scene?.Process?.Id} SceneType:{scene?.SceneType} EntityId {tEntity?.Id} : Error {e}");
         }
         finally
         {

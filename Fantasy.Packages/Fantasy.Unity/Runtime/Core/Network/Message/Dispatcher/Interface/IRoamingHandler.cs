@@ -48,23 +48,23 @@ public abstract class Roaming<TEntity, TMessage> : IAddressMessageHandler where 
             return;
         }
 
+        uint errorCode = 0;
         try
         {
             await Run(tEntity, rMessage);
         }
         catch (Exception e)
         {
-            if (entity is not Scene scene)
-            {
-                scene = entity.Scene;
-            }
-
-            Log.Error($"SceneConfigId:{session.Scene.SceneConfigId} ProcessConfigId:{scene.Process.Id} SceneType:{scene.SceneType} EntityId {tEntity.Id} : Error {e}");
+            errorCode = InnerErrorCode.ErrRpcFail;
+            var scene = entity as Scene ?? entity?.Scene;
+            Log.Error($"SceneConfigId:{session?.Scene?.SceneConfigId} ProcessConfigId:{scene?.Process?.Id} SceneType:{scene?.SceneType} EntityId {tEntity?.Id} : Error {e}");
         }
         finally
         {
             rMessage.Dispose();
-            session.Send(MessageObjectPool<AddressResponse>.Rent(), rpcId);
+            var addressResponse = MessageObjectPool<AddressResponse>.Rent();
+            addressResponse.ErrorCode = errorCode;
+            session.Send(addressResponse, rpcId);
         }
     }
 
@@ -137,17 +137,13 @@ public abstract class RoamingRPC<TEntity, TAddressRequest, TAddressResponse> : I
         }
         catch (Exception e)
         {
-            if (entity is not Scene scene)
-            {
-                scene = entity.Scene;
-            }
-
-            Log.Error($"SceneConfigId:{session.Scene.SceneConfigId} ProcessConfigId:{scene.Process.Id} SceneType:{scene.SceneType} EntityId {tEntity.Id} : Error {e}");
-            
             if (!isReply)
             {
                 response.ErrorCode = InnerErrorCode.ErrRpcFail;
             }
+
+            var scene = entity as Scene ?? entity?.Scene;
+            Log.Error($"SceneConfigId:{session?.Scene?.SceneConfigId} ProcessConfigId:{scene?.Process?.Id} SceneType:{scene?.SceneType} EntityId {tEntity?.Id} : Error {e}");
         }
         finally
         {
