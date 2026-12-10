@@ -94,11 +94,6 @@ public static class ExporterSettingsService
                     Value = string.Empty,
                     Comment = "ProtoBuf生成到客户端的文件夹位置"
                 },
-                SharedOpCodeCacheFile = new SettingItem
-                {
-                    Value = "OpCode.Cache",
-                    Comment = "主协议与子包共享的OpCode缓存文件"
-                },
                 ExportType = ProtocolExportType.All,
                 SplitOuterMessagesByFile = true,
                 OpCodeAllocation = new OpCodeAllocationSettings(),
@@ -125,7 +120,6 @@ public static class ExporterSettingsService
             ProtocolDir = ResolvePath(settings.Export.NetworkProtocolDirectory.Value, pathBase),
             ServerDir = ResolveOptionalPath(settings.Export.NetworkProtocolServerDirectory.Value, pathBase),
             ClientDir = ResolveOptionalPath(settings.Export.NetworkProtocolClientDirectory.Value, pathBase),
-            OpCodeCacheFile = ResolveOptionalPath(settings.Export.SharedOpCodeCacheFile.Value, pathBase),
             SplitOuterMessagesByFile = settings.Export.SplitOuterMessagesByFile,
             OpCodeAllocation = settings.Export.OpCodeAllocation,
             ExportType = settings.Export.ExportType,
@@ -189,7 +183,6 @@ public static class ExporterSettingsService
         settings.Export.NetworkProtocolDirectory ??= new SettingItem();
         settings.Export.NetworkProtocolServerDirectory ??= new SettingItem();
         settings.Export.NetworkProtocolClientDirectory ??= new SettingItem();
-        settings.Export.SharedOpCodeCacheFile ??= new SettingItem();
         settings.Export.OpCodeAllocation ??= new OpCodeAllocationSettings();
         settings.Export.OpCodeAllocation.Domains ??= [];
         settings.Export.OpCodeAllocation.PinnedIndices = settings.Export.OpCodeAllocation.PinnedIndices == null
