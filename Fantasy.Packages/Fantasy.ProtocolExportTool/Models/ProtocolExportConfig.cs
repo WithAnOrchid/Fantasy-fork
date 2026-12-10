@@ -14,7 +14,6 @@ public class ProtocolExportConfig
     public string ProtocolDir { get; set; } = string.Empty;
     public string ServerDir { get; set; } = string.Empty;
     public string ClientDir { get; set; } = string.Empty;
-    public string OpCodeCacheFile { get; set; } = string.Empty;
     public bool SplitOuterMessagesByFile { get; set; } = true;
     public OpCodeAllocationSettings OpCodeAllocation { get; set; } = new();
     public List<ProtocolExportTarget> PackageExports { get; set; } = new();

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -577,7 +578,16 @@ public abstract partial class AProtocolExporter(
     {
         var validator = new ProtocolValidator();
         var isOuter = protocol.Equals("Outer", StringComparison.OrdinalIgnoreCase);
-        var opCodeGenerator = new OpCodeGenerator(isOuter, _opCodeAllocation, _sharedUsedCodes);
+        OpCodeGenerator opCodeGenerator;
+        try
+        {
+            opCodeGenerator = new OpCodeGenerator(isOuter, _opCodeAllocation, _sharedUsedCodes);
+        }
+        catch (InvalidOperationException ex)
+        {
+            _errors.Add($"[red]{Markup.Escape(ex.Message)}[/]");
+            return;
+        }
 
         // 1. 解析所有文件
         foreach (var (filePath, fileLines) in ReadProtocolFilesLinesWithPath(protocol))
@@ -657,17 +667,17 @@ public abstract partial class AProtocolExporter(
             canonical.Append("M|")
                 .Append(message.Name).Append('|')
                 .Append(message.InterfaceType).Append('|')
-                .Append(message.OpCode?.Code ?? 0).Append('|')
+                .Append((message.OpCode?.Code ?? 0).ToString(CultureInfo.InvariantCulture)).Append('|')
                 .Append(message.ResponseType ?? string.Empty).Append('|')
                 .Append(message.CustomRouteType ?? string.Empty).Append('|')
-                .Append(message.ErrorCodeIndex).Append('\n');
+                .Append(message.ErrorCodeIndex.ToString(CultureInfo.InvariantCulture)).Append('\n');
 
             foreach (var field in message.Fields
                          .Where(f => f.CustomTextLine == null)
                          .OrderBy(f => f.KeyIndex))
             {
                 canonical.Append("F|")
-                    .Append(field.KeyIndex).Append('|')
+                    .Append(field.KeyIndex.ToString(CultureInfo.InvariantCulture)).Append('|')
                     .Append(field.Name).Append('|')
                     .Append(field.CollectionType).Append('|')
                     .Append(field.Type).Append('|')
@@ -685,7 +695,7 @@ public abstract partial class AProtocolExporter(
             {
                 canonical.Append("V|")
                     .Append(value.Name).Append('|')
-                    .Append(value.Value).Append('\n');
+                    .Append(value.Value.ToString(CultureInfo.InvariantCulture)).Append('\n');
             }
         }
 
