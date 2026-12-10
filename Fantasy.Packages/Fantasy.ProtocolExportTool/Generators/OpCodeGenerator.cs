@@ -1,25 +1,42 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using Fantasy.Network;
 using Fantasy.ProtocolExportTool.Models;
 
 namespace Fantasy.ProtocolExportTool.Generators;
 
 /// <summary>
-/// OpCode 生成器 - 为消息生成唯一的 OpCode
+/// 确定性 OpCode 生成器：按配置的域号段对消息名哈希或使用显式固定索引，彻底消除增量缓存与撞号顺延。
 /// </summary>
-public sealed class OpCodeGenerator(bool isOuter, IReadOnlyDictionary<string, uint> existingCodes, IReadOnlyDictionary<uint, string> existingCodeOwners)
+public sealed class OpCodeGenerator
 {
-    private const uint MaxIndex = 0x7FFFFF;
-    private readonly ProtocolOpCode _opCode = new();
-    private readonly HashSet<uint> _usedCodes = new(existingCodeOwners.Keys);
-    private readonly IReadOnlyDictionary<string, uint> _existingCodes = existingCodes;
-    private readonly IReadOnlyDictionary<uint, string> _existingCodeOwners = existingCodeOwners;
+    public const uint MinUserIndex = 10001;
+    public const uint MaxUserIndex = 8388606; // 0x7FFFFE，保留 0x7FFFFF (8388607) 给基准测试
+
+    private readonly bool _isOuter;
+    private readonly OpCodeAllocationSettings _allocation;
+    private readonly Dictionary<string, OpCodeDomainRangeSettings> _domainsByName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<uint, string> _usedCodeOwners;
     private readonly Dictionary<string, uint> _assignedCodes = new(StringComparer.Ordinal);
 
     public OpCodeGenerator(bool isOuter)
-        : this(isOuter, new Dictionary<string, uint>(StringComparer.Ordinal), new Dictionary<uint, string>())
+        : this(isOuter, new OpCodeAllocationSettings(), new Dictionary<uint, string>())
     {
+    }
+
+    public OpCodeGenerator(
+        bool isOuter,
+        OpCodeAllocationSettings? allocation,
+        Dictionary<uint, string>? sharedCodeOwners = null)
+    {
+        _isOuter = isOuter;
+        _allocation = allocation ?? new OpCodeAllocationSettings();
+        _usedCodeOwners = sharedCodeOwners ?? new Dictionary<uint, string>();
+        ValidateAllocation(_allocation);
     }
 
     public IReadOnlyDictionary<string, uint> AssignedCodes => _assignedCodes;
@@ -27,160 +44,146 @@ public sealed class OpCodeGenerator(bool isOuter, IReadOnlyDictionary<string, ui
     public OpcodeInfo Generate(MessageDefinition message)
     {
         var protocolType = GetProtocolType(message.InterfaceType);
-        var opcodeInfo = new OpcodeInfo
+        var index = AllocateIndex(message);
+        var code = OpCode.Create(message.Protocol.OpCodeType, protocolType, index);
+
+        if (!_usedCodeOwners.TryAdd(code, message.Name))
+        {
+            var existingOwner = _usedCodeOwners[code];
+            throw new InvalidOperationException(
+                $"OpCode 冲突：{code}（Protocol={protocolType}, Index={index}）同时被消息 '{existingOwner}' 与 '{message.Name}' 命中。请重命名消息或调整域号段配置，禁止顺延。");
+        }
+
+        _assignedCodes[message.Name] = code;
+        return new OpcodeInfo
         {
             Name = message.Name,
-            ProtocolType = message.Protocol.OpCodeType
+            ProtocolType = message.Protocol.OpCodeType,
+            Code = code
         };
-
-        if (_existingCodes.TryGetValue(message.Name, out var existingCode) &&
-            _existingCodeOwners.TryGetValue(existingCode, out var owner) &&
-            string.Equals(owner, message.Name, StringComparison.Ordinal) &&
-            IsMatchingProtocol(existingCode, message.Protocol.OpCodeType, protocolType))
-        {
-            opcodeInfo.Code = existingCode;
-            _assignedCodes[message.Name] = existingCode;
-            return opcodeInfo;
-        }
-
-        opcodeInfo.Code = GenerateNewCode(message, protocolType);
-        _assignedCodes[message.Name] = opcodeInfo.Code;
-        return opcodeInfo;
     }
 
-    private static bool IsMatchingProtocol(uint code, uint opCodeProtocolType, uint protocolType)
+    private void ValidateAllocation(OpCodeAllocationSettings allocation)
     {
-        OpCodeIdStruct opCodeId = code;
-        return opCodeId.OpCodeProtocolType == opCodeProtocolType && opCodeId.Protocol == protocolType;
-    }
+        ValidateRange("Default", allocation.DefaultStartIndex, allocation.DefaultEndIndex);
 
-    private uint GenerateNewCode(MessageDefinition message, uint protocolType)
-    {
-        var counter = GetCounterValue(message.InterfaceType);
-
-        while (true)
+        var domains = new List<OpCodeDomainRangeSettings>(allocation.Domains.Count);
+        foreach (var range in allocation.Domains)
         {
-            if (counter > MaxIndex)
+            if (string.IsNullOrWhiteSpace(range.Domain))
             {
-                throw new InvalidOperationException($"协议类型 '{message.InterfaceType}' 的 OpCode 已超过 23 位索引上限 {MaxIndex}。");
+                throw new InvalidOperationException("OpCodeAllocation.Domains 存在空的 Domain 名称。");
             }
 
-            var code = OpCode.Create(message.Protocol.OpCodeType, protocolType, counter);
-            counter++;
-            if (_usedCodes.Add(code))
+            ValidateRange(range.Domain, range.StartIndex, range.EndIndex);
+            if (!_domainsByName.TryAdd(range.Domain.Trim(), range))
             {
-                SetCounterValue(message.InterfaceType, counter);
-                return code;
+                throw new InvalidOperationException($"OpCodeAllocation.Domains 存在重复域 '{range.Domain}'。");
+            }
+
+            foreach (var existing in domains)
+            {
+                var overlaps = range.StartIndex <= existing.EndIndex && existing.StartIndex <= range.EndIndex;
+                if (overlaps)
+                {
+                    throw new InvalidOperationException(
+                        $"OpCode 域号段重叠：'{existing.Domain}' ({existing.StartIndex}..{existing.EndIndex}) 与 '{range.Domain}' ({range.StartIndex}..{range.EndIndex})。");
+                }
+            }
+
+            domains.Add(range);
+        }
+
+        foreach (var (messageName, pinnedIndex) in allocation.PinnedIndices)
+        {
+            if (string.IsNullOrWhiteSpace(messageName))
+            {
+                throw new InvalidOperationException("OpCodeAllocation.PinnedIndices 存在空的消息名。");
+            }
+
+            if (pinnedIndex is < MinUserIndex or > MaxUserIndex)
+            {
+                throw new InvalidOperationException(
+                    $"固定 OpCode 索引 '{messageName}'={pinnedIndex} 超出允许范围 [{MinUserIndex}, {MaxUserIndex}]。");
             }
         }
+    }
+
+    private static void ValidateRange(string label, uint startIndex, uint endIndex)
+    {
+        if (startIndex < MinUserIndex || endIndex > MaxUserIndex || startIndex > endIndex)
+        {
+            throw new InvalidOperationException(
+                $"OpCode 号段 '{label}' 范围 [{startIndex}, {endIndex}] 无效，必须位于 [{MinUserIndex}, {MaxUserIndex}] 且 Start <= End。");
+        }
+    }
+
+    private uint AllocateIndex(MessageDefinition message)
+    {
+        if (_allocation.PinnedIndices.TryGetValue(message.Name, out var pinnedIndex))
+        {
+            return pinnedIndex;
+        }
+
+        var domain = ResolveDomainName(message.SourceFilePath);
+        uint startIndex;
+        uint endIndex;
+        if (!string.IsNullOrEmpty(domain) && _domainsByName.TryGetValue(domain, out var range))
+        {
+            startIndex = range.StartIndex;
+            endIndex = range.EndIndex;
+        }
+        else
+        {
+            startIndex = _allocation.DefaultStartIndex;
+            endIndex = _allocation.DefaultEndIndex;
+        }
+
+        var span = (ulong)(endIndex - startIndex + 1);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(message.Name));
+        var value = BinaryPrimitives.ReadUInt64BigEndian(hash);
+        return startIndex + (uint)(value % span);
+    }
+
+    private static string ResolveDomainName(string sourceFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourceFilePath))
+        {
+            return string.Empty;
+        }
+
+        return Path.GetFileNameWithoutExtension(sourceFilePath).Trim();
     }
 
     private uint GetProtocolType(string interfaceType)
     {
         return interfaceType switch
         {
-            "IMessage" when isOuter => _opCode.Message = OpCodeType.OuterMessage,
-            "IMessage" => _opCode.Message = OpCodeType.InnerMessage,
-            "IRequest" when isOuter => _opCode.Request = OpCodeType.OuterRequest,
-            "IRequest" => _opCode.Request = OpCodeType.InnerRequest,
-            "IResponse" when isOuter => _opCode.Response = OpCodeType.OuterResponse,
-            "IResponse" => _opCode.Response = OpCodeType.InnerResponse,
-            "IAddressMessage" when !isOuter => _opCode.AddressMessage = OpCodeType.InnerAddressMessage,
-            "IAddressRequest" when !isOuter => _opCode.AddressRequest = OpCodeType.InnerAddressRequest,
-            "IAddressResponse" when !isOuter => _opCode.AddressResponse = OpCodeType.InnerAddressResponse,
-            "IAddressableMessage" when isOuter => _opCode.AddressableMessage = OpCodeType.OuterAddressableMessage,
-            "IAddressableMessage" when !isOuter => _opCode.AddressableMessage = OpCodeType.InnerAddressableMessage,
-            "IAddressableRequest" when isOuter => _opCode.AddressableRequest = OpCodeType.OuterAddressableRequest,
-            "IAddressableRequest" when !isOuter => _opCode.AddressableRequest = OpCodeType.InnerAddressableRequest,
-            "IAddressableResponse" when isOuter => _opCode.AddressableResponse = OpCodeType.OuterAddressableResponse,
-            "IAddressableResponse" when !isOuter => _opCode.AddressableResponse = OpCodeType.InnerAddressableResponse,
-            "ICustomRouteMessage" when isOuter => _opCode.CustomRouteMessage = OpCodeType.OuterCustomRouteMessage,
-            "ICustomRouteRequest" when isOuter => _opCode.CustomRouteRequest = OpCodeType.OuterCustomRouteRequest,
-            "ICustomRouteResponse" when isOuter => _opCode.CustomRouteResponse = OpCodeType.OuterCustomRouteResponse,
-            "IRoamingMessage" when isOuter => _opCode.RoamingMessage = OpCodeType.OuterRoamingMessage,
-            "IRoamingMessage" when !isOuter => _opCode.RoamingMessage = OpCodeType.InnerRoamingMessage,
-            "IRoamingRequest" when isOuter => _opCode.RoamingRequest = OpCodeType.OuterRoamingRequest,
-            "IRoamingRequest" when !isOuter => _opCode.RoamingRequest = OpCodeType.InnerRoamingRequest,
-            "IRoamingResponse" when isOuter => _opCode.RoamingResponse = OpCodeType.OuterRoamingResponse,
-            "IRoamingResponse" when !isOuter => _opCode.RoamingResponse = OpCodeType.InnerRoamingResponse,
+            "IMessage" when _isOuter => OpCodeType.OuterMessage,
+            "IMessage" => OpCodeType.InnerMessage,
+            "IRequest" when _isOuter => OpCodeType.OuterRequest,
+            "IRequest" => OpCodeType.InnerRequest,
+            "IResponse" when _isOuter => OpCodeType.OuterResponse,
+            "IResponse" => OpCodeType.InnerResponse,
+            "IAddressMessage" when !_isOuter => OpCodeType.InnerAddressMessage,
+            "IAddressRequest" when !_isOuter => OpCodeType.InnerAddressRequest,
+            "IAddressResponse" when !_isOuter => OpCodeType.InnerAddressResponse,
+            "IAddressableMessage" when _isOuter => OpCodeType.OuterAddressableMessage,
+            "IAddressableMessage" when !_isOuter => OpCodeType.InnerAddressableMessage,
+            "IAddressableRequest" when _isOuter => OpCodeType.OuterAddressableRequest,
+            "IAddressableRequest" when !_isOuter => OpCodeType.InnerAddressableRequest,
+            "IAddressableResponse" when _isOuter => OpCodeType.OuterAddressableResponse,
+            "IAddressableResponse" when !_isOuter => OpCodeType.InnerAddressableResponse,
+            "ICustomRouteMessage" when _isOuter => OpCodeType.OuterCustomRouteMessage,
+            "ICustomRouteRequest" when _isOuter => OpCodeType.OuterCustomRouteRequest,
+            "ICustomRouteResponse" when _isOuter => OpCodeType.OuterCustomRouteResponse,
+            "IRoamingMessage" when _isOuter => OpCodeType.OuterRoamingMessage,
+            "IRoamingMessage" when !_isOuter => OpCodeType.InnerRoamingMessage,
+            "IRoamingRequest" when _isOuter => OpCodeType.OuterRoamingRequest,
+            "IRoamingRequest" when !_isOuter => OpCodeType.InnerRoamingRequest,
+            "IRoamingResponse" when _isOuter => OpCodeType.OuterRoamingResponse,
+            "IRoamingResponse" when !_isOuter => OpCodeType.InnerRoamingResponse,
             _ => throw new InvalidOperationException($"Unsupported interface type: {interfaceType}")
         };
-    }
-
-    private uint GetCounterValue(string interfaceType)
-    {
-        return interfaceType switch
-        {
-            "IMessage" => _opCode.AMessage,
-            "IRequest" => _opCode.ARequest,
-            "IResponse" => _opCode.AResponse,
-            "IAddressMessage" when !isOuter => _opCode.AAddressMessage,
-            "IAddressRequest" when !isOuter => _opCode.AAddressRequest,
-            "IAddressResponse" when !isOuter => _opCode.AAddressResponse,
-            "IAddressableMessage" => _opCode.AAddressableMessage,
-            "IAddressableRequest" => _opCode.AAddressableRequest,
-            "IAddressableResponse" => _opCode.AAddressableResponse,
-            "ICustomRouteMessage" when isOuter => _opCode.ACustomRouteMessage,
-            "ICustomRouteRequest" when isOuter => _opCode.ACustomRouteRequest,
-            "ICustomRouteResponse" when isOuter => _opCode.ACustomRouteResponse,
-            "IRoamingMessage" => _opCode.ARoamingMessage,
-            "IRoamingRequest" => _opCode.ARoamingRequest,
-            "IRoamingResponse" => _opCode.ARoamingResponse,
-            _ => throw new InvalidOperationException($"Unsupported interface type: {interfaceType}")
-        };
-    }
-
-    private void SetCounterValue(string interfaceType, uint value)
-    {
-        switch (interfaceType)
-        {
-            case "IMessage":
-                _opCode.AMessage = value;
-                return;
-            case "IRequest":
-                _opCode.ARequest = value;
-                return;
-            case "IResponse":
-                _opCode.AResponse = value;
-                return;
-            case "IAddressMessage" when !isOuter:
-                _opCode.AAddressMessage = value;
-                return;
-            case "IAddressRequest" when !isOuter:
-                _opCode.AAddressRequest = value;
-                return;
-            case "IAddressResponse" when !isOuter:
-                _opCode.AAddressResponse = value;
-                return;
-            case "IAddressableMessage":
-                _opCode.AAddressableMessage = value;
-                return;
-            case "IAddressableRequest":
-                _opCode.AAddressableRequest = value;
-                return;
-            case "IAddressableResponse":
-                _opCode.AAddressableResponse = value;
-                return;
-            case "ICustomRouteMessage" when isOuter:
-                _opCode.ACustomRouteMessage = value;
-                return;
-            case "ICustomRouteRequest" when isOuter:
-                _opCode.ACustomRouteRequest = value;
-                return;
-            case "ICustomRouteResponse" when isOuter:
-                _opCode.ACustomRouteResponse = value;
-                return;
-            case "IRoamingMessage":
-                _opCode.ARoamingMessage = value;
-                return;
-            case "IRoamingRequest":
-                _opCode.ARoamingRequest = value;
-                return;
-            case "IRoamingResponse":
-                _opCode.ARoamingResponse = value;
-                return;
-            default:
-                throw new InvalidOperationException($"Unsupported interface type: {interfaceType}");
-        }
     }
 }

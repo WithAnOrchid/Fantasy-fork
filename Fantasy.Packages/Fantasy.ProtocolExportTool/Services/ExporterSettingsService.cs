@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -99,6 +100,8 @@ public static class ExporterSettingsService
                     Comment = "主协议与子包共享的OpCode缓存文件"
                 },
                 ExportType = ProtocolExportType.All,
+                SplitOuterMessagesByFile = true,
+                OpCodeAllocation = new OpCodeAllocationSettings(),
                 PackageExports = []
             }
         };
@@ -123,6 +126,8 @@ public static class ExporterSettingsService
             ServerDir = ResolveOptionalPath(settings.Export.NetworkProtocolServerDirectory.Value, pathBase),
             ClientDir = ResolveOptionalPath(settings.Export.NetworkProtocolClientDirectory.Value, pathBase),
             OpCodeCacheFile = ResolveOptionalPath(settings.Export.SharedOpCodeCacheFile.Value, pathBase),
+            SplitOuterMessagesByFile = settings.Export.SplitOuterMessagesByFile,
+            OpCodeAllocation = settings.Export.OpCodeAllocation,
             ExportType = settings.Export.ExportType,
             PackageExports = settings.Export.PackageExports.ConvertAll(package => new ProtocolExportTarget
             {
@@ -185,6 +190,11 @@ public static class ExporterSettingsService
         settings.Export.NetworkProtocolServerDirectory ??= new SettingItem();
         settings.Export.NetworkProtocolClientDirectory ??= new SettingItem();
         settings.Export.SharedOpCodeCacheFile ??= new SettingItem();
+        settings.Export.OpCodeAllocation ??= new OpCodeAllocationSettings();
+        settings.Export.OpCodeAllocation.Domains ??= [];
+        settings.Export.OpCodeAllocation.PinnedIndices = settings.Export.OpCodeAllocation.PinnedIndices == null
+            ? new Dictionary<string, uint>(StringComparer.Ordinal)
+            : new Dictionary<string, uint>(settings.Export.OpCodeAllocation.PinnedIndices, StringComparer.Ordinal);
         settings.Export.PackageExports ??= [];
 
         foreach (var package in settings.Export.PackageExports)

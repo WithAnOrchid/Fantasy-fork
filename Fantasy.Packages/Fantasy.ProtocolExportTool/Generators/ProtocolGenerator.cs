@@ -7,7 +7,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using Fantasy.ProtocolExportTool.Generators.Parsers;
 using Fantasy.ProtocolExportTool.Models;
-using Fantasy.ProtocolExportTool.Services;
 using Spectre.Console;
 
 namespace Fantasy.ProtocolExportTool.Generators;
@@ -18,18 +17,16 @@ public class ProtocolGenerator
     {
         var targets = CreateTargets(config);
         ValidateUniqueMessageNames(targets);
-        var cachePath = string.IsNullOrWhiteSpace(config.OpCodeCacheFile)
-            ? Path.Combine(Path.GetFullPath(config.ProtocolDir), "OpCode.Cache")
-            : Path.GetFullPath(config.OpCodeCacheFile);
-
-        using var opCodeCache = OpCodeCacheSession.Open(cachePath);
+        var sharedUsedCodes = new Dictionary<uint, string>();
         var jobs = targets.ConvertAll(target => new ExportJob(
             target,
             new CSharpExporter(
                 target.ProtocolDir,
                 target.ClientDir,
                 target.ServerDir,
-                opCodeCache,
+                config.OpCodeAllocation,
+                config.SplitOuterMessagesByFile,
+                sharedUsedCodes,
                 target.ExportType)));
 
         foreach (var job in jobs)
@@ -46,7 +43,7 @@ public class ProtocolGenerator
 
         if (validationFailed)
         {
-            throw new InvalidOperationException("协议验证失败，未生成代码，也未更新 OpCode.Cache。");
+            throw new InvalidOperationException("协议验证失败，未生成代码。");
         }
 
         foreach (var job in jobs)
@@ -54,9 +51,6 @@ public class ProtocolGenerator
             ct.ThrowIfCancellationRequested();
             await GenerateTargetAsync(job, ct);
         }
-
-        ct.ThrowIfCancellationRequested();
-        opCodeCache.Commit();
     }
 
     private static List<ProtocolExportTarget> CreateTargets(ProtocolExportConfig config)
