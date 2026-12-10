@@ -232,12 +232,14 @@ namespace Fantasy.Async
                 TimerId = 0;
             }
 
-            Tcs.SetException(new OperationCanceledException(cancellationToken));
+            var tcs = Tcs;
 
             if (!_isDequeued && CoroutineLock is CoroutineLock ownerLock)
             {
                 ownerLock.TrimCanceledWaiters(CoroutineLockQueueKey);
             }
+
+            tcs.SetException(new OperationCanceledException(cancellationToken));
         }
 
         internal void RecycleCanceled()

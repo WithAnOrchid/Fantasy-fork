@@ -388,6 +388,11 @@ namespace Fantasy.Async
                 Interlocked.Decrement(ref _activeCount);
                 throw new TimeoutException($"[FlowLock] timeout Id={waitForId} Tag={tag ?? "null"}");
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                Interlocked.Decrement(ref _activeCount);
+                throw new OperationCanceledException(cancellationToken);
+            }
             catch
             {
                 Interlocked.Decrement(ref _activeCount); // 失败，activeCount 回退

@@ -205,10 +205,21 @@ public class WebSocketServerNetwork : ANetwork
             return false;
         }
 
+        var isMappedIpv6 = networkIp.IsIPv4MappedToIPv6;
         var normalizedNetwork = NormalizeIpAddress(networkIp);
         if (normalizedNetwork.AddressFamily != candidate.AddressFamily)
         {
             return false;
+        }
+
+        if (isMappedIpv6)
+        {
+            if (prefixLength < 96 || prefixLength > 128)
+            {
+                return false;
+            }
+
+            prefixLength -= 96;
         }
 
         var networkBytes = normalizedNetwork.GetAddressBytes();
