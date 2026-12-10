@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq.Expressions;
+using System.Threading;
 using Fantasy.Async;
 using Fantasy.Entitas;
 #pragma warning disable CS8625 // Cannot convert null literal to non-nullable reference type.
@@ -235,5 +236,99 @@ public partial interface IDatabase : IDisposable
     /// 根据指定类型创建数据库，用于存储实体。
     /// </summary>
     FTask CreateDB(Type type);
+
+    #region CancellationTokenOverloads
+
+    FTask<long> Count<T>(CancellationToken cancellationToken, string? name = null) where T : Entity;
+
+    FTask<long> Count<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, string? name = null) where T : Entity;
+
+    FTask<bool> Exist<T>(CancellationToken cancellationToken, string? name = null) where T : Entity;
+
+    FTask<bool> Exist<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, string? name = null) where T : Entity;
+
+    FTask<T> QueryNotLock<T>(long id, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<T> Query<T>(long id, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<(int count, List<T> dates)> QueryCountAndDatesByPage<T>(Expression<Func<T, bool>> filter, int pageIndex,
+        int pageSize, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<(int count, List<T> dates)> QueryCountAndDatesByPage<T>(Expression<Func<T, bool>> filter, int pageIndex,
+        int pageSize, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<List<T>> QueryByPage<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize,
+        CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<List<T>> QueryByPage<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize, string[] cols,
+        CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<List<T>> QueryByPageOrderBy<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize,
+        Expression<Func<T, object>> orderByExpression, CancellationToken cancellationToken, bool isAsc = true, bool isDeserialize = false,
+        string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<T?> First<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null)
+        where T : Entity;
+
+    FTask<T> First<T>(string json, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<List<T>> QueryOrderBy<T>(Expression<Func<T, bool>> filter, Expression<Func<T, object>> orderByExpression,
+        CancellationToken cancellationToken, bool isAsc = true, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<List<T>> Query<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null)
+        where T : Entity;
+
+    FTask<List<T>> Query<T>(Expression<Func<T, bool>> filter, Expression<Func<T, object>>[] cols,
+        CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask Query(long id, List<string> collectionNames, List<Entity> result, CancellationToken cancellationToken, bool isDeserialize = false, Scene? scene = null);
+
+    FTask<List<T>> QueryJson<T>(string json, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask<List<T>> QueryJson<T>(string json, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null)
+        where T : Entity;
+
+    FTask<List<T>> QueryJson<T>(long taskId, string json, CancellationToken cancellationToken, bool isDeserialize = false, string? name = null, Scene? scene = null)
+        where T : Entity;
+
+    FTask<List<T>> Query<T>(Expression<Func<T, bool>> filter, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false,
+        string? name = null, Scene? scene = null) where T : Entity;
+
+    FTask Save<T>(T entity, CancellationToken cancellationToken, string? name = null) where T : Entity;
+
+    FTask Save(long id, List<(Entity, string)> entities, CancellationToken cancellationToken);
+
+    FTask Save<T>(object transactionSession, T entity, CancellationToken cancellationToken, string? name = null) where T : Entity;
+
+    FTask Insert<T>(T entity, CancellationToken cancellationToken, string? name = null) where T : Entity, new();
+
+    FTask InsertBatch<T>(IEnumerable<T> list, CancellationToken cancellationToken, string? name = null) where T : Entity, new();
+
+    FTask InsertBatch<T>(object transactionSession, IEnumerable<T> list, CancellationToken cancellationToken, string? name = null) where T : Entity, new();
+
+    FTask<long> Remove<T>(object transactionSession, long id, CancellationToken cancellationToken, string? name = null) where T : Entity, new();
+
+    FTask<long> Remove<T>(long id, CancellationToken cancellationToken, string? name = null) where T : Entity, new();
+
+    FTask<long> Remove<T>(long coroutineLockQueueKey, object transactionSession, Expression<Func<T, bool>> filter,
+        CancellationToken cancellationToken, string? name = null) where T : Entity, new();
+
+    FTask<long> Remove<T>(long coroutineLockQueueKey, Expression<Func<T, bool>> filter, CancellationToken cancellationToken, string? name = null)
+        where T : Entity, new();
+
+    FTask<long> Sum<T>(Expression<Func<T, bool>> filter, Expression<Func<T, object>> sumExpression, CancellationToken cancellationToken, string? name = null)
+        where T : Entity;
+
+    FTask CreateIndex<T>(string collection, CancellationToken cancellationToken, params object[] keys) where T : Entity;
+
+    FTask CreateIndex<T>(CancellationToken cancellationToken, params object[] keys) where T : Entity;
+
+    FTask CreateIndex<T>(object[] keys, object[] options, CancellationToken cancellationToken) where T : Entity;
+
+    FTask CreateDB<T>(CancellationToken cancellationToken) where T : Entity;
+
+    FTask CreateDB(Type type, CancellationToken cancellationToken);
+
+    #endregion
 }
 #endif

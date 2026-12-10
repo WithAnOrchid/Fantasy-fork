@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq.Expressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Fantasy.Async;
 using Fantasy.DataStructure.Collection;
@@ -1168,6 +1169,706 @@ namespace Fantasy.Database
             }
 
             await _mongoDatabase.CreateCollectionAsync(name);
+
+            _collections.Add(name);
+        }
+
+        #endregion
+
+        #region CancellationTokenOverloads
+
+        public async FTask<long> Sum<T>(Expression<Func<T, bool>> filter, Expression<Func<T, object>> sumExpression, CancellationToken cancellationToken, string? collection = null) where T : Entity
+        {
+            var member = (MemberExpression)((UnaryExpression)sumExpression.Body).Operand;
+            var projection = new BsonDocument("_id", "null").Add("Result", new BsonDocument("$sum", $"${member.Member.Name}"));
+            var data = await GetCollection<T>(collection).Aggregate().Match(filter).Group(projection).FirstOrDefaultAsync(cancellationToken);
+            return data == null ? 0 : Convert.ToInt64(data["Result"]);
+        }
+
+        public async FTask<long> Count<T>(CancellationToken cancellationToken, string? collection = null) where T : Entity
+        {
+            return await GetCollection<T>(collection).CountDocumentsAsync(d => true, cancellationToken: cancellationToken);
+        }
+
+        public async FTask<long> Count<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, string? collection = null) where T : Entity
+        {
+            return await GetCollection<T>(collection).CountDocumentsAsync(filter, cancellationToken: cancellationToken);
+        }
+
+        public async FTask<bool> Exist<T>(CancellationToken cancellationToken, string? collection = null) where T : Entity
+        {
+            return await Count<T>(cancellationToken, collection) > 0;
+        }
+
+        public async FTask<bool> Exist<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, string? collection = null) where T : Entity
+        {
+            return await Count(filter, cancellationToken, collection) > 0;
+        }
+
+        public async FTask<T> QueryNotLock<T>(long id, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            using var cursor = await GetCollection<T>(collection).FindAsync(d => d.Id == id, cancellationToken: cancellationToken);
+            var v = await cursor.FirstOrDefaultAsync(cancellationToken);
+
+            if (isDeserialize && v != null)
+            {
+                v.Deserialize(scene ?? _scene);
+            }
+
+            return v;
+        }
+
+        public async FTask<T> Query<T>(long id, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            using (await _dataBaseLock.Wait(id, cancellationToken))
+            {
+                using var cursor = await GetCollection<T>(collection).FindAsync(d => d.Id == id, cancellationToken: cancellationToken);
+                var v = await cursor.FirstOrDefaultAsync(cancellationToken);
+
+                if (isDeserialize && v != null)
+                {
+                    v.Deserialize(scene ?? _scene);
+                }
+
+                return v;
+            }
+        }
+
+        public async FTask<(int count, List<T> dates)> QueryCountAndDatesByPage<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var count = await Count(filter, cancellationToken, collection);
+                var dates = await QueryByPage(filter, pageIndex, pageSize, cancellationToken, isDeserialize, collection, scene);
+                return ((int)count, dates);
+            }
+        }
+
+        public async FTask<(int count, List<T> dates)> QueryCountAndDatesByPage<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var count = await Count(filter, cancellationToken, collection);
+                var dates = await QueryByPage(filter, pageIndex, pageSize, cols, cancellationToken, isDeserialize, collection, scene);
+                return ((int)count, dates);
+            }
+        }
+
+        public async FTask<List<T>> QueryByPage<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var list = await GetCollection<T>(collection).Find(filter).Skip((pageIndex - 1) * pageSize)
+                    .Limit(pageSize)
+                    .ToListAsync(cancellationToken);
+
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+
+                return list;
+            }
+        }
+
+        public async FTask<List<T>> QueryByPage<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var projection = Builders<T>.Projection.Include("");
+
+                foreach (var col in cols)
+                {
+                    projection = projection.Include(col);
+                }
+                
+                var list = await GetCollection<T>(collection).Find(filter).Project<T>(projection)
+                    .Skip((pageIndex - 1) * pageSize).Limit(pageSize).ToListAsync(cancellationToken);
+
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+
+                return list;
+            }
+        }
+
+        public async FTask<List<T>> QueryByPageOrderBy<T>(Expression<Func<T, bool>> filter, int pageIndex, int pageSize, Expression<Func<T, object>> orderByExpression, CancellationToken cancellationToken, bool isAsc = true, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                List<T> list;
+                
+                if (isAsc)
+                {
+                    list = await GetCollection<T>(collection).Find(filter).SortBy(orderByExpression).Skip((pageIndex - 1) * pageSize).Limit(pageSize).ToListAsync(cancellationToken);
+                }
+                else
+                {
+                    list = await GetCollection<T>(collection).Find(filter).SortByDescending(orderByExpression).Skip((pageIndex - 1) * pageSize).Limit(pageSize).ToListAsync(cancellationToken);
+                }
+
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+                
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+
+                return list;
+            }
+        }
+
+        public async FTask<T?> First<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                using var cursor = await GetCollection<T>(collection).FindAsync(filter, cancellationToken: cancellationToken);
+                var t = await cursor.FirstOrDefaultAsync(cancellationToken);
+
+                if (isDeserialize && t != null)
+                {
+                    t.Deserialize(scene ?? _scene);
+                }
+
+                return t;
+            }
+        }
+
+        public async FTask<T> First<T>(string json, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var projection = Builders<T>.Projection.Include("");
+
+                foreach (var col in cols)
+                {
+                    projection = projection.Include(col);
+                }
+
+                var options = new FindOptions<T, T> { Projection = projection };
+
+                FilterDefinition<T> filterDefinition = new JsonFilterDefinition<T>(json);
+
+                using var cursor = await GetCollection<T>(collection).FindAsync(filterDefinition, options, cancellationToken);
+                var t = await cursor.FirstOrDefaultAsync(cancellationToken);
+
+                if (isDeserialize && t != null)
+                {
+                    t.Deserialize(scene ?? _scene);
+                }
+
+                return t;
+            }
+        }
+
+        public async FTask<List<T>> QueryOrderBy<T>(Expression<Func<T, bool>> filter, Expression<Func<T, object>> orderByExpression, CancellationToken cancellationToken, bool isAsc = true, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                List<T> list;
+                
+                if (isAsc)
+                {
+                    list = await GetCollection<T>(collection).Find(filter).SortBy(orderByExpression).ToListAsync(cancellationToken);
+                }
+                else
+                {
+                    list = await GetCollection<T>(collection).Find(filter).SortByDescending(orderByExpression).ToListAsync(cancellationToken);
+                }
+
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+                
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+
+                return list;
+            }
+        }
+
+        public async FTask<List<T>> Query<T>(Expression<Func<T, bool>> filter, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                using var cursor = await GetCollection<T>(collection).FindAsync(filter, cancellationToken: cancellationToken);
+                var list = await cursor.ToListAsync(cancellationToken);
+                
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+                
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+                
+                return list;
+            }
+        }
+
+        public async FTask Query(long id, List<string>? collectionNames, List<Entity> result, CancellationToken cancellationToken, bool isDeserialize = false, Scene? scene = null)
+        {
+            using (await _dataBaseLock.Wait(id, cancellationToken))
+            {
+                if (collectionNames == null || collectionNames.Count == 0)
+                {
+                    return;
+                }
+
+                foreach (var collectionName in collectionNames)
+                {
+                    using var cursor = await GetCollection(collectionName).FindAsync(d => d.Id == id, cancellationToken: cancellationToken);
+
+                    var e = await cursor.FirstOrDefaultAsync(cancellationToken);
+
+                    if (e == null)
+                    {
+                        continue;
+                    }
+
+                    if (isDeserialize)
+                    {
+                        e.Deserialize(scene ?? _scene);
+                    }
+
+                    result.Add(e);
+                }
+            }
+        }
+
+        public async FTask<List<T>> QueryJson<T>(string json, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                FilterDefinition<T> filterDefinition = new JsonFilterDefinition<T>(json);
+                using var cursor = await GetCollection<T>(collection).FindAsync(filterDefinition, cancellationToken: cancellationToken);
+                var list = await cursor.ToListAsync(cancellationToken);
+                
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+                
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+                
+                return list;
+            }
+        }
+
+        public async FTask<List<T>> QueryJson<T>(string json, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var projection = Builders<T>.Projection.Include("");
+
+                foreach (var col in cols)
+                {
+                    projection = projection.Include(col);
+                }
+
+                var options = new FindOptions<T, T> { Projection = projection };
+
+                FilterDefinition<T> filterDefinition = new JsonFilterDefinition<T>(json);
+
+                using var cursor = await GetCollection<T>(collection).FindAsync(filterDefinition, options, cancellationToken);
+                var list = await cursor.ToListAsync(cancellationToken);
+                
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+                
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+                
+                return list;
+            }
+        }
+
+        public async FTask<List<T>> QueryJson<T>(long taskId, string json, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(taskId, cancellationToken))
+            {
+                FilterDefinition<T> filterDefinition = new JsonFilterDefinition<T>(json);
+                using var cursor = await GetCollection<T>(collection).FindAsync(filterDefinition, cancellationToken: cancellationToken);
+                var list = await cursor.ToListAsync(cancellationToken);
+                
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+                
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+                
+                return list;
+            }
+        }
+
+        public async FTask<List<T>> Query<T>(Expression<Func<T, bool>> filter, string[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var projection = Builders<T>.Projection.Include("_id");
+
+                foreach (var t in cols)
+                {
+                    projection = projection.Include(t);
+                }
+
+                var list = await GetCollection<T>(collection).Find(filter).Project<T>(projection).ToListAsync(cancellationToken);
+                
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+                
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+                
+                return list;
+            }
+        }
+
+        public async FTask<List<T>> Query<T>(Expression<Func<T, bool>> filter, Expression<Func<T, object>>[] cols, CancellationToken cancellationToken, bool isDeserialize = false, string? collection = null, Scene? scene = null) where T : Entity
+        {
+            var currentScene = scene ?? _scene;
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                var projection = Builders<T>.Projection.Include("_id");
+
+                foreach (var col in cols)
+                {
+                    if (col.Body is not MemberExpression memberExpression)
+                    {
+                        throw new ArgumentException("Lambda expression must be a member access expression.");
+                    }
+
+                    projection = projection.Include(memberExpression.Member.Name);
+                }
+
+                var list = await GetCollection<T>(collection).Find(filter).Project<T>(projection).ToListAsync(cancellationToken);
+
+                if (!isDeserialize || list is not { Count: > 0 })
+                {
+                    return list;
+                }
+
+                foreach (var entity in list)
+                {
+                    entity.Deserialize(currentScene);
+                }
+
+                return list;
+            }
+        }
+
+        public async FTask Save<T>(object transactionSession, T? entity, CancellationToken cancellationToken, string? collection = null) where T : Entity
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (entity == null)
+            {
+                Log.Error($"save entity is null: {typeof(T).Name}");
+                return;
+            }
+
+            var clone = _serializer.CloneEntity<T>(entity);
+
+            using (await _dataBaseLock.Wait(clone.Id, cancellationToken))
+            {
+                await GetCollection<T>(collection).ReplaceOneAsync(
+                    (IClientSessionHandle)transactionSession, d => d.Id == clone.Id, clone,
+                    new ReplaceOptions { IsUpsert = true }, cancellationToken);
+            }
+        }
+
+        public async FTask Save<T>(T? entity, CancellationToken cancellationToken, string? collection = null) where T : Entity
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (entity == null)
+            {
+                Log.Error($"save entity is null: {typeof(T).Name}");
+                return;
+            }
+
+            var clone = _serializer.CloneEntity(entity);
+
+            using (await _dataBaseLock.Wait(clone.Id, cancellationToken))
+            {
+                await GetCollection<T>(collection).ReplaceOneAsync(d => d.Id == clone.Id, clone, new ReplaceOptions { IsUpsert = true }, cancellationToken);
+            }
+        }
+
+        public async FTask Save<T>(Expression<Func<T, bool>> filter, T? entity, CancellationToken cancellationToken, string? collection = null) where T : Entity, new()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (entity == null)
+            {
+                Log.Error($"save entity is null: {typeof(T).Name}");
+                return;
+            }
+
+            T clone = _serializer.CloneEntity(entity);
+
+            using (await _dataBaseLock.Wait(clone.Id, cancellationToken))
+            {
+                await GetCollection<T>(collection).ReplaceOneAsync<T>(filter, clone, new ReplaceOptions { IsUpsert = true }, cancellationToken);
+            }
+        }
+
+        public async FTask Save(long id, List<(Entity, string)>? entities, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (entities == null || entities.Count == 0)
+            {
+                Log.Error("save entity is null");
+                return;
+            }
+
+            using var listPool = ListPool<(Entity, string)>.Create();
+            
+            foreach (var entity in entities)
+            {
+                listPool.Add((_serializer.CloneEntity(entity.Item1), entity.Item2));
+            }
+
+            using (await _dataBaseLock.Wait(id, cancellationToken))
+            {
+                foreach (var clone in listPool)
+                {
+                    try
+                    {
+                        await GetCollection(clone.Item2).ReplaceOneAsync(d => d.Id == clone.Item1.Id, clone.Item1, new ReplaceOptions { IsUpsert = true }, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Error($"Save List Entity Error: {clone.Item2} {clone}\n{e}");
+                    }
+                }
+            }
+        }
+
+        public async FTask Insert<T>(T? entity, CancellationToken cancellationToken, string? collection = null) where T : Entity, new()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (entity == null)
+            {
+                Log.Error($"insert entity is null: {typeof(T).Name}");
+                return;
+            }
+
+            var clone = _serializer.CloneEntity(entity);
+            
+            using (await _dataBaseLock.Wait(entity.Id, cancellationToken))
+            {
+                await GetCollection<T>(collection).InsertOneAsync(clone, cancellationToken: cancellationToken);
+            }
+        }
+
+        public async FTask InsertBatch<T>(IEnumerable<T> list, CancellationToken cancellationToken, string? collection = null) where T : Entity, new()
+        {
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                await GetCollection<T>(collection).InsertManyAsync(list, cancellationToken: cancellationToken);
+            }
+        }
+
+        public async FTask InsertBatch<T>(object transactionSession, IEnumerable<T> list, CancellationToken cancellationToken, string? collection = null)
+            where T : Entity, new()
+        {
+            using (await _dataBaseLock.Wait(RandomHelper.RandInt64() % DefaultTaskSize, cancellationToken))
+            {
+                await GetCollection<T>(collection).InsertManyAsync((IClientSessionHandle)transactionSession, list, cancellationToken: cancellationToken);
+            }
+        }
+        
+        public async Task Insert<T>(BsonDocument bsonDocument, long taskId, CancellationToken cancellationToken) where T : Entity
+        {
+            using (await _dataBaseLock.Wait(taskId, cancellationToken))
+            {
+                await GetCollection<BsonDocument>(typeof(T).Name).InsertOneAsync(bsonDocument, cancellationToken: cancellationToken);
+            }
+        }
+
+        public async FTask<long> Remove<T>(object transactionSession, long id, CancellationToken cancellationToken, string? collection = null)
+            where T : Entity, new()
+        {
+            using (await _dataBaseLock.Wait(id, cancellationToken))
+            {
+                var result = await GetCollection<T>(collection)
+                    .DeleteOneAsync((IClientSessionHandle)transactionSession, d => d.Id == id, cancellationToken: cancellationToken);
+                return result.DeletedCount;
+            }
+        }
+
+        public async FTask<long> Remove<T>(long id, CancellationToken cancellationToken, string? collection = null) where T : Entity, new()
+        {
+            using (await _dataBaseLock.Wait(id, cancellationToken))
+            {
+                var result = await GetCollection<T>(collection).DeleteOneAsync(d => d.Id == id, cancellationToken);
+                return result.DeletedCount;
+            }
+        }
+
+        public async FTask<long> Remove<T>(long coroutineLockQueueKey, object transactionSession,
+            Expression<Func<T, bool>> filter, CancellationToken cancellationToken, string? collection = null) where T : Entity, new()
+        {
+            using (await _dataBaseLock.Wait(coroutineLockQueueKey, cancellationToken))
+            {
+                var result = await GetCollection<T>(collection)
+                    .DeleteManyAsync((IClientSessionHandle)transactionSession, filter, cancellationToken: cancellationToken);
+                return result.DeletedCount;
+            }
+        }
+
+        public async FTask<long> Remove<T>(long coroutineLockQueueKey, Expression<Func<T, bool>> filter,
+            CancellationToken cancellationToken, string? collection = null) where T : Entity, new()
+        {
+            using (await _dataBaseLock.Wait(coroutineLockQueueKey, cancellationToken))
+            {
+                var result = await GetCollection<T>(collection).DeleteManyAsync(filter, cancellationToken);
+                return result.DeletedCount;
+            }
+        }
+
+        public async FTask CreateIndex<T>(string collection, CancellationToken cancellationToken, params object[]? keys) where T : Entity
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (keys == null || keys.Length <= 0)
+            {
+                return;
+            }
+
+            var indexModels = new List<CreateIndexModel<T>>();
+
+            foreach (object key in keys)
+            {
+                IndexKeysDefinition<T> indexKeysDefinition = (IndexKeysDefinition<T>)key;
+
+                indexModels.Add(new CreateIndexModel<T>(indexKeysDefinition));
+            }
+
+            await GetCollection<T>(collection).Indexes.CreateManyAsync(indexModels, cancellationToken);
+        }
+
+        public async FTask CreateIndex<T>(CancellationToken cancellationToken, params object[]? keys) where T : Entity
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (keys == null)
+            {
+                return;
+            }
+
+            List<CreateIndexModel<T>> indexModels = new List<CreateIndexModel<T>>();
+
+            foreach (object key in keys)
+            {
+                IndexKeysDefinition<T> indexKeysDefinition = (IndexKeysDefinition<T>)key;
+
+                indexModels.Add(new CreateIndexModel<T>(indexKeysDefinition));
+            }
+
+            await GetCollection<T>().Indexes.CreateManyAsync(indexModels, cancellationToken);
+        }
+
+        public async FTask CreateIndex<T>(object[]? keys, object[]? options, CancellationToken cancellationToken) where T : Entity
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (keys == null  || options == null)
+            {
+                return;
+            }
+            
+            var indexModels = new List<CreateIndexModel<T>>();
+
+            for (var i = 0; i < keys.Length; i++)
+            {
+                var indexKeysDefinition = (IndexKeysDefinition<T>)keys[i];
+                var createIndexOptions = (CreateIndexOptions)options[i];
+                indexModels.Add(new CreateIndexModel<T>(indexKeysDefinition, createIndexOptions));
+            }
+
+            await GetCollection<T>().Indexes.CreateManyAsync(indexModels, cancellationToken);
+        }
+
+        public async FTask CreateDB<T>(CancellationToken cancellationToken) where T : Entity
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string name = typeof(T).Name;
+
+            if (_collections.Contains(name))
+            {
+                return;
+            }
+
+            await _mongoDatabase.CreateCollectionAsync(name, cancellationToken: cancellationToken);
+
+            _collections.Add(name);
+        }
+
+        public async FTask CreateDB(Type type, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string name = type.Name;
+
+            if (_collections.Contains(name))
+            {
+                return;
+            }
+
+            await _mongoDatabase.CreateCollectionAsync(name, cancellationToken: cancellationToken);
 
             _collections.Add(name);
         }

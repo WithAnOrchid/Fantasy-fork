@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using Fantasy.Event;
 using Fantasy.Pool;
 
@@ -79,9 +80,15 @@ namespace Fantasy.Async
         private bool _isSetResult;
         private bool _isAcquired;
         private bool _isReleased;
+        private bool _isCanceled;
+        private bool _isDequeued;
         private int _timeOut;
         private FTask<WaitCoroutineLock> _tcs;
         private WaitCoroutineLockPool _waitCoroutineLockPool;
+        private CancellationTokenRegistration _cancellationRegistration;
+
+        internal bool IsCanceled => _isCanceled;
+
         internal void Initialize(ICoroutineLock coroutineLock, WaitCoroutineLockPool waitCoroutineLockPool, ref long coroutineLockQueueKey, ref long lockId, string tag, int timeOut)
         {
             Tag = tag;
@@ -102,6 +109,8 @@ namespace Fantasy.Async
                 return;
             }
             
+            DisposeCancellationRegistration();
+
             if (TimerId != 0)
             {
                 _waitCoroutineLockPool.RemoveTimeoutTimer(TimerId);
@@ -126,6 +135,8 @@ namespace Fantasy.Async
             _isSetResult = false;
             _isAcquired = false;
             _isReleased = false;
+            _isCanceled = false;
+            _isDequeued = false;
             _timeOut = 0;
             CoroutineLockQueueKey = 0;
             CoroutineLock = null;
@@ -167,8 +178,120 @@ namespace Fantasy.Async
             get { return _tcs ??= FTask<WaitCoroutineLock>.Create(); }
         }
 
+        internal void MarkDequeued()
+        {
+            _isDequeued = true;
+        }
+
+        internal void RegisterCancellation(Scene scene, CancellationToken cancellationToken)
+        {
+            var expectedLockId = LockId;
+            _cancellationRegistration = cancellationToken.Register(() =>
+            {
+                if (scene == null || scene.IsDisposed)
+                {
+                    return;
+                }
+
+                var synchronizationContext = scene.ThreadSynchronizationContext;
+                if (synchronizationContext == null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    synchronizationContext.Post(() =>
+                    {
+                        if (!scene.IsDisposed)
+                        {
+                            CancelFromSceneThread(expectedLockId, cancellationToken);
+                        }
+                    });
+                }
+                catch
+                {
+                    // 场景或同步上下文正在销毁时忽略投递异常。
+                }
+            });
+        }
+
+        private void CancelFromSceneThread(long expectedLockId, CancellationToken cancellationToken)
+        {
+            if (LockId != expectedLockId || _isSetResult || _isCanceled || _isAcquired || _isReleased)
+            {
+                return;
+            }
+
+            _isCanceled = true;
+            DisposeCancellationRegistration();
+
+            if (TimerId != 0)
+            {
+                _waitCoroutineLockPool.RemoveTimeoutTimer(TimerId);
+                TimerId = 0;
+            }
+
+            Tcs.SetException(new OperationCanceledException(cancellationToken));
+
+            if (!_isDequeued && CoroutineLock is CoroutineLock ownerLock)
+            {
+                ownerLock.TrimCanceledWaiters(CoroutineLockQueueKey);
+            }
+        }
+
+        internal void RecycleCanceled()
+        {
+            if (LockId == 0)
+            {
+                return;
+            }
+
+            DisposeCancellationRegistration();
+
+            if (TimerId != 0)
+            {
+                _waitCoroutineLockPool.RemoveTimeoutTimer(TimerId);
+                TimerId = 0;
+            }
+
+            var waitCoroutineLockPool = _waitCoroutineLockPool;
+            _tcs = null;
+            Tag = null;
+            LockId = 0;
+            TimerId = 0;
+            _isSetResult = false;
+            _isAcquired = false;
+            _isReleased = false;
+            _isCanceled = false;
+            _isDequeued = false;
+            _timeOut = 0;
+            CoroutineLockQueueKey = 0;
+            CoroutineLock = null;
+            _waitCoroutineLockPool = null;
+            waitCoroutineLockPool.Return(this);
+        }
+
+        private void DisposeCancellationRegistration()
+        {
+            var registration = _cancellationRegistration;
+            _cancellationRegistration = default;
+            registration.Dispose();
+        }
+
         internal void SetResult()
         {
+            if (_isCanceled)
+            {
+                var coroutineLock = CoroutineLock;
+                var key = CoroutineLockQueueKey;
+                RecycleCanceled();
+                coroutineLock?.Release(key);
+                return;
+            }
+
+            DisposeCancellationRegistration();
+
             if (_isSetResult)
             {
                 Log.Error("WaitCoroutineLock is already SetResult");
