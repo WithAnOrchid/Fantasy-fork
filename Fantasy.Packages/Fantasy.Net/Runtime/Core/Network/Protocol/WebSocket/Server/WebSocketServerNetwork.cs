@@ -1,8 +1,10 @@
 #if FANTASY_NET
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using Fantasy.Async;
 using Fantasy.Network.Interface;
 
@@ -102,40 +104,154 @@ public class WebSocketServerNetwork : ANetwork
     }
 
     /// <summary>
-    /// 从HTTP请求中获取真实客户端IP地址
-    /// 优先级: X-Real-IP > X-Forwarded-For > CF-Connecting-IP > RemoteEndPoint
+    /// 从 HTTP 请求中解析真实客户端 IP；仅当直连对端命中受信任代理白名单时才按从右向左剥离可信代理的方式读取转发头。
     /// </summary>
     private static IPEndPoint GetRealClientIpEndPoint(HttpListenerRequest request)
     {
-        var port = request.RemoteEndPoint.Port;
-        // 1. 检查 X-Real-IP (Nginx常用,单个IP)
-        var realIp = request.Headers["X-Real-IP"];
-        if (TryParseIpFromHeader(realIp, out var realIpAddress) && realIpAddress != null)
+        return ResolveClientIpEndPoint(request.RemoteEndPoint, request.Headers, ProgramDefine.WebSocketTrustedProxies);
+    }
+
+    public static IPEndPoint ResolveClientIpEndPoint(
+        IPEndPoint remoteEndPoint,
+        NameValueCollection? headers,
+        IReadOnlyList<string>? trustedProxies)
+    {
+        if (headers == null || trustedProxies == null || trustedProxies.Count == 0)
+        {
+            return remoteEndPoint;
+        }
+
+        if (!IsTrustedProxy(remoteEndPoint.Address, trustedProxies))
+        {
+            return remoteEndPoint;
+        }
+
+        var port = remoteEndPoint.Port;
+        var forwardedFor = headers["X-Forwarded-For"];
+        if (!string.IsNullOrWhiteSpace(forwardedFor))
+        {
+            var resolvedFromForwarded = ResolveFromForwardedFor(forwardedFor, trustedProxies);
+            if (resolvedFromForwarded != null)
+            {
+                return new IPEndPoint(resolvedFromForwarded, port);
+            }
+        }
+
+        if (TryParseIpFromHeader(headers["X-Real-IP"], out var realIpAddress) && realIpAddress != null)
         {
             return new IPEndPoint(realIpAddress, port);
         }
-        // 2. 检查 X-Forwarded-For (标准头,格式: client, proxy1, proxy2)
-        var forwardedFor = request.Headers["X-Forwarded-For"];
-        if (!string.IsNullOrEmpty(forwardedFor))
-        {
-            var span = forwardedFor.AsSpan();
-            var commaIndex = span.IndexOf(',');
-            var firstIpSpan = commaIndex >= 0 ? span.Slice(0, commaIndex) : span;
-            
-            firstIpSpan = firstIpSpan.Trim();
-            if (firstIpSpan.Length > 0 && IPAddress.TryParse(firstIpSpan, out var forwardedIpAddress))
-            {
-                return new IPEndPoint(forwardedIpAddress, port);
-            }
-        }
-        // 3. 检查 CF-Connecting-IP (Cloudflare)
-        var cfIp = request.Headers["CF-Connecting-IP"];
-        if (TryParseIpFromHeader(cfIp, out var cfIpAddress) && cfIpAddress != null)
+
+        if (TryParseIpFromHeader(headers["CF-Connecting-IP"], out var cfIpAddress) && cfIpAddress != null)
         {
             return new IPEndPoint(cfIpAddress, port);
         }
-        // 4. 回退到直连IP
-        return request.RemoteEndPoint;
+
+        return remoteEndPoint;
+    }
+
+    private static IPAddress? ResolveFromForwardedFor(string forwardedFor, IReadOnlyList<string> trustedProxies)
+    {
+        var hops = forwardedFor.Split(',', StringSplitOptions.RemoveEmptyEntries);
+        IPAddress? lastTrusted = null;
+
+        for (var i = hops.Length - 1; i >= 0; i--)
+        {
+            var hopSpan = hops[i].AsSpan().Trim();
+            if (hopSpan.Length == 0 || !IPAddress.TryParse(hopSpan, out var hopAddress))
+            {
+                return lastTrusted;
+            }
+
+            if (IsTrustedProxy(hopAddress, trustedProxies))
+            {
+                lastTrusted = hopAddress;
+                continue;
+            }
+
+            return hopAddress;
+        }
+
+        return lastTrusted;
+    }
+
+    private static bool IsTrustedProxy(IPAddress address, IReadOnlyList<string> trustedProxies)
+    {
+        var normalized = NormalizeIpAddress(address);
+        for (var i = 0; i < trustedProxies.Count; i++)
+        {
+            var entry = trustedProxies[i];
+            if (!string.IsNullOrWhiteSpace(entry) && TryMatchTrustedEntry(normalized, entry.AsSpan().Trim()))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryMatchTrustedEntry(IPAddress candidate, ReadOnlySpan<char> entry)
+    {
+        var slashIndex = entry.IndexOf('/');
+        if (slashIndex < 0)
+        {
+            return IPAddress.TryParse(entry, out var exactIp) && NormalizeIpAddress(exactIp).Equals(candidate);
+        }
+
+        var networkSpan = entry.Slice(0, slashIndex).Trim();
+        var prefixSpan = entry.Slice(slashIndex + 1).Trim();
+        if (!IPAddress.TryParse(networkSpan, out var networkIp) || !int.TryParse(prefixSpan, out var prefixLength))
+        {
+            return false;
+        }
+
+        var isMappedIpv6 = networkIp.IsIPv4MappedToIPv6;
+        var normalizedNetwork = NormalizeIpAddress(networkIp);
+        if (normalizedNetwork.AddressFamily != candidate.AddressFamily)
+        {
+            return false;
+        }
+
+        if (isMappedIpv6)
+        {
+            if (prefixLength < 96 || prefixLength > 128)
+            {
+                return false;
+            }
+
+            prefixLength -= 96;
+        }
+
+        var networkBytes = normalizedNetwork.GetAddressBytes();
+        var candidateBytes = candidate.GetAddressBytes();
+        var maxBits = networkBytes.Length * 8;
+        if (prefixLength < 0 || prefixLength > maxBits)
+        {
+            return false;
+        }
+
+        var fullBytes = prefixLength / 8;
+        for (var i = 0; i < fullBytes; i++)
+        {
+            if (networkBytes[i] != candidateBytes[i])
+            {
+                return false;
+            }
+        }
+
+        var remainingBits = prefixLength % 8;
+        if (remainingBits == 0)
+        {
+            return true;
+        }
+
+        var mask = (byte)(0xFF << (8 - remainingBits));
+        return (networkBytes[fullBytes] & mask) == (candidateBytes[fullBytes] & mask);
+    }
+
+    private static IPAddress NormalizeIpAddress(IPAddress address)
+    {
+        return address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
     }
 
     /// <summary>

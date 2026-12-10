@@ -44,6 +44,7 @@ namespace Fantasy.Async
         public Scene Scene { get; }
         public CoroutineLockComponent CoroutineLockComponent { get; }
         FTask<WaitCoroutineLock> Wait(long waitForId, string tag = null, int timeOut = 30000);
+        FTask<WaitCoroutineLock> Wait(long waitForId, CancellationToken cancellationToken, string tag = null, int timeOut = 30000);
     }
 
     /// <summary>
@@ -93,8 +94,21 @@ namespace Fantasy.Async
         /// <param name="tag">用于查询协程锁的标记，可不传入，只有在超时的时候排查是哪个锁超时时使用</param>
         /// <param name="timeOut">等待多久会超时，当到达设定的时候会把当前锁给按照超时处理</param>
         /// <returns></returns>
-        public async FTask<WaitCoroutineLock> Wait(long waitForId, string tag = null, int timeOut = 30000)
+        public FTask<WaitCoroutineLock> Wait(long waitForId, string tag = null, int timeOut = 30000)
         {
+            return Wait(waitForId, CancellationToken.None, tag, timeOut);
+        }
+
+        /// <summary>
+        /// 等待上一个任务完成，并支持在排队等待期间响应取消令牌。
+        /// </summary>
+        public async FTask<WaitCoroutineLock> Wait(long waitForId, CancellationToken cancellationToken, string tag = null, int timeOut = 30000)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
             var waitCoroutineLock = CoroutineLockComponent.WaitCoroutineLockPool.Rent(this, ref waitForId, tag, timeOut);
 
             if (!_queue.TryGetValue(waitForId, out var queue))
@@ -105,8 +119,27 @@ namespace Fantasy.Async
                 return waitCoroutineLock;
             }
 
+            var task = waitCoroutineLock.Tcs;
             queue.Enqueue(waitCoroutineLock);
-            return await waitCoroutineLock.Tcs;
+            if (cancellationToken.CanBeCanceled)
+            {
+                waitCoroutineLock.RegisterCancellation(Scene, cancellationToken);
+            }
+
+            return await task;
+        }
+
+        internal void TrimCanceledWaiters(long waitingKey)
+        {
+            if (!_queue.TryGetValue(waitingKey, out var queue))
+            {
+                return;
+            }
+
+            while (queue.Count > 0 && queue.Peek().IsCanceled)
+            {
+                queue.Dequeue().RecycleCanceled();
+            }
         }
         /// <summary>
         /// 按照先入先出的顺序，释放最早的一个协程锁
@@ -143,39 +176,56 @@ namespace Fantasy.Async
                 return default;
             }
 
-            if (coroutineLockQueue.Count == 0)
+            var waitingCount = 0;
+            WaitCoroutineLock head = null;
+            foreach (var waiter in coroutineLockQueue)
             {
-                return new CoroutineLockState(true, 0, null, 0);
+                if (waiter.IsCanceled)
+                {
+                    continue;
+                }
+
+                head ??= waiter;
+                waitingCount++;
             }
 
-            var head = coroutineLockQueue.Peek();
-            return new CoroutineLockState(true, coroutineLockQueue.Count, head.Tag, head.TimeOut);
+            return head == null
+                ? new CoroutineLockState(true, 0, null, 0)
+                : new CoroutineLockState(true, waitingCount, head.Tag, head.TimeOut);
         }
 
         private bool TryCoroutineLockQueueDequeue(CoroutineLockQueue coroutineLockQueue)
         {
-            if (!coroutineLockQueue.TryDequeue(out var waitCoroutineLock))
+            while (coroutineLockQueue.TryDequeue(out var waitCoroutineLock))
             {
-                CoroutineLockComponent.CoroutineLockQueuePool.Return(coroutineLockQueue);
-                return false;
+                if (waitCoroutineLock.IsCanceled)
+                {
+                    waitCoroutineLock.RecycleCanceled();
+                    continue;
+                }
+
+                waitCoroutineLock.MarkDequeued();
+
+                if (waitCoroutineLock.TimerId != 0)
+                {
+                    Scene.TimerComponent.Net.Remove(waitCoroutineLock.TimerId);
+                }
+
+                try
+                {
+                    // 放到下一帧执行,如果不这样会导致逻辑的顺序不正常。
+                    Scene.ThreadSynchronizationContext.Post(waitCoroutineLock.SetResult);
+                }
+                catch (Exception e)
+                {
+                    Log.Error($"Error in disposing CoroutineLock: {e}");
+                }
+
+                return true;
             }
 
-            if (waitCoroutineLock.TimerId != 0)
-            {
-                Scene.TimerComponent.Net.Remove(waitCoroutineLock.TimerId);
-            }
-
-            try
-            {
-                // 放到下一帧执行,如果不这样会导致逻辑的顺序不正常。
-                Scene.ThreadSynchronizationContext.Post(waitCoroutineLock.SetResult);
-            }
-            catch (Exception e)
-            {
-                Log.Error($"Error in disposing CoroutineLock: {e}");
-            }
-
-            return true;
+            CoroutineLockComponent.CoroutineLockQueuePool.Return(coroutineLockQueue);
+            return false;
         }
 
         /// <summary>
@@ -292,18 +342,36 @@ namespace Fantasy.Async
         /// 串行等待某个Id。且同时会总体限流: 超过锁所设定上限数量值的并发FTask等到有空余任务位后再执行。
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public async FTask<WaitCoroutineLock> Wait(long waitForId, string tag = null, int timeOut = 30000)
+        public FTask<WaitCoroutineLock> Wait(long waitForId, string tag = null, int timeOut = 30000)
         {
+            return Wait(waitForId, CancellationToken.None, tag, timeOut);
+        }
+
+        /// <summary>
+        /// 串行等待某个Id并支持取消令牌；同时受总体限流控制。
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public async FTask<WaitCoroutineLock> Wait(long waitForId, CancellationToken cancellationToken, string tag = null, int timeOut = 30000)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
             // 先标记 active 增加（只在成功进入临界区时最终减掉）
             Interlocked.Increment(ref _activeCount);
 
             long idIndex = Math.Abs(waitForId % FTaskFlowLimit);
-            var cancelToken = new CancellationTokenSource(timeOut);// TODO 这里CancelToken的逻辑可能可以优化, 等我研究一下再来改进, 先不要在乎这些细节
+            using var cancelToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (timeOut > 0)
+            {
+                cancelToken.CancelAfter(timeOut);
+            }
 
             try
             {
                 // 按 id 串行等待
-                if (!await _idSem[idIndex].WaitAsync(timeOut, cancelToken.Token))
+                if (!await _idSem[idIndex].WaitAsync(timeOut > 0 ? timeOut : Timeout.Infinite, cancelToken.Token))
                 {
                     throw new TimeoutException($"[FlowLock] timeout Id={waitForId} Tag={tag ?? "null"}");
                 }
@@ -314,6 +382,16 @@ namespace Fantasy.Async
                 var waitCoroutineLock = CoroutineLockComponent.WaitCoroutineLockPool.Rent(this, ref idIndex, tag, timeOut);
                 waitCoroutineLock.SetAcquired();
                 return waitCoroutineLock;
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                Interlocked.Decrement(ref _activeCount);
+                throw new TimeoutException($"[FlowLock] timeout Id={waitForId} Tag={tag ?? "null"}");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                Interlocked.Decrement(ref _activeCount);
+                throw new OperationCanceledException(cancellationToken);
             }
             catch
             {

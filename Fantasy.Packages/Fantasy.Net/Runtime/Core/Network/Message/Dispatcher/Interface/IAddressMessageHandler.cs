@@ -75,12 +75,8 @@ public abstract class Address<TEntity, TMessage> : IAddressMessageHandler where 
         }
         catch (Exception e)
         {
-            if (entity is not Scene scene)
-            {
-                scene = entity.Scene;
-            }
-
-            Log.Error($"SceneConfigId:{session.Scene.SceneConfigId} ProcessConfigId:{scene.Process.Id} SceneType:{scene.SceneType} EntityId {tEntity.Id} : Error {e}");
+            var scene = entity as Scene ?? entity?.Scene;
+            Log.Error($"SceneConfigId:{session?.Scene?.SceneConfigId} ProcessConfigId:{scene?.Process?.Id} SceneType:{scene?.SceneType} EntityId {tEntity?.Id} : Error {e}");
         }
         finally
         {
@@ -160,17 +156,13 @@ public abstract class AddressRPC<TEntity, TAddressRequest, TAddressResponse> : I
         }
         catch (Exception e)
         {
-            if (entity is not Scene scene)
-            {
-                scene = entity.Scene;
-            }
-                
-            Log.Error($"SceneConfigId:{session.Scene.SceneConfigId} ProcessConfigId:{scene.Process.Id} SceneType:{scene.SceneType} EntityId {tEntity.Id} : Error {e}");
-            
             if (!isReply)
             {
                 response.ErrorCode = InnerErrorCode.ErrRpcFail;
             }
+
+            var scene = entity as Scene ?? entity?.Scene;
+            Log.Error($"SceneConfigId:{session?.Scene?.SceneConfigId} ProcessConfigId:{scene?.Process?.Id} SceneType:{scene?.SceneType} EntityId {tEntity?.Id} : Error {e}");
         }
         finally
         {

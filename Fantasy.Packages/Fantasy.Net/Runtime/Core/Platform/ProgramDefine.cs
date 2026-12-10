@@ -76,6 +76,11 @@ namespace Fantasy
         /// 服务端外网 TCP 连接最老未写出包龄硬限（毫秒）；小于等于 0 表示不限。
         /// </summary>
         public static long OuterTcpMaxPendingSendAgeMs { get; set; } = DefaultOuterTcpMaxPendingSendAgeMs;
+
+        /// <summary>
+        /// 受信任的 WebSocket 反向代理 IP 或 CIDR 网段列表；为空时不信任任何代理转发头，仅使用直连对端 IP。
+        /// </summary>
+        public static string[] WebSocketTrustedProxies { get; set; } = Array.Empty<string>();
         
         /// <summary>
         /// 内部网络通讯协议类型。

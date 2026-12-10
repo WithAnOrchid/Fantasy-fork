@@ -4,7 +4,6 @@ using System.Linq;
 using System.Text;
 using Fantasy.ProtocolExportTool.Abstract;
 using Fantasy.ProtocolExportTool.Models;
-using Fantasy.ProtocolExportTool.Services;
 // ReSharper disable PossibleMultipleEnumeration
 
 namespace Fantasy.ProtocolExportTool.Generators;
@@ -13,9 +12,11 @@ public sealed class CSharpExporter(
     string protocolDirectory,
     string clientDirectory,
     string serverDirectory,
-    OpCodeCacheSession opCodeCache,
+    OpCodeAllocationSettings opCodeAllocation,
+    bool splitOuterMessagesByFile,
+    Dictionary<uint, string> sharedUsedCodes,
     ProtocolExportType protocolExportType)
-    : AProtocolExporter(protocolDirectory, clientDirectory, serverDirectory, opCodeCache, protocolExportType)
+    : AProtocolExporter(protocolDirectory, clientDirectory, serverDirectory, opCodeAllocation, splitOuterMessagesByFile, sharedUsedCodes, protocolExportType)
 {
     private static readonly HashSet<string> CSharpKeywords = new(StringComparer.Ordinal)
     {
@@ -188,12 +189,20 @@ public sealed class CSharpExporter(
                  """;
     }
 
-    protected override string GenerateOuterOpcode(IReadOnlyList<OpcodeInfo> opcodeInfos)
+    protected override string GenerateOuterOpcode(IReadOnlyList<OpcodeInfo> opcodeInfos, string outerProtocolHash)
     {
-        if (opcodeInfos.Count == 0)
+        if (opcodeInfos.Count == 0 && string.IsNullOrEmpty(outerProtocolHash))
         {
             return string.Empty;
         }
+
+        var lines = new List<string>(opcodeInfos.Count + 1);
+        if (!string.IsNullOrEmpty(outerProtocolHash))
+        {
+            lines.Add($"        public const string OuterProtocolHash = \"{outerProtocolHash}\";");
+        }
+
+        lines.AddRange(opcodeInfos.Select(x => $"        public const uint {EscapeIdentifier(x.Name)} = {x.Code};"));
 
         return $$"""
                  // ReSharper disable InconsistentNaming
@@ -204,8 +213,7 @@ public sealed class CSharpExporter(
                      /// </summary>
                      public static partial class OuterOpcode
                      {
-                 {{string.Join(Environment.NewLine, opcodeInfos
-                     .Select(x => $"        public const uint {EscapeIdentifier(x.Name)} = {x.Code};"))}}
+                 {{string.Join(Environment.NewLine, lines)}}
                      }
                  }
                  """;
@@ -234,7 +242,10 @@ public sealed class CSharpExporter(
                  """;
     }
 
-    protected override string GenerateOuterMessages(IReadOnlySet<string> outerNamespaces, IReadOnlyDictionary<string, MessageDefinition> messageDefinitions)
+    protected override string GenerateOuterMessages(
+        IReadOnlySet<string> outerNamespaces,
+        IReadOnlyDictionary<string, MessageDefinition> messageDefinitions,
+        IReadOnlyDictionary<string, MessageDefinition> allKnownMessages)
     {
         return messageDefinitions.Count == 0 ? string.Empty : $$"""
                                                                 using LightProto;
@@ -264,7 +275,7 @@ public sealed class CSharpExporter(
                                                                 // ReSharper disable ConditionIsAlwaysTrueOrFalseAccordingToNullableAPIContract
                                                                 namespace Fantasy
                                                                 {
-                                                                {{GenerateMessages("OuterOpcode", messageDefinitions)}}
+                                                                {{GenerateMessages("OuterOpcode", messageDefinitions, allKnownMessages)}}
                                                                 }
                                                                 """;
     }
@@ -300,7 +311,7 @@ public sealed class CSharpExporter(
                                                                 #pragma warning disable CS8602 // Dereference of a possibly null reference in generated message copies.
                                                                 namespace Fantasy
                                                                 {
-                                                                {{GenerateMessages("InnerOpcode", messageDefinitions)}}
+                                                                {{GenerateMessages("InnerOpcode", messageDefinitions, messageDefinitions)}}
                                                                 }
                                                                 """;
     }
@@ -472,7 +483,10 @@ public sealed class CSharpExporter(
         return builder.ToString();
     }
 
-    private string GenerateMessages(string opcodeName, IReadOnlyDictionary<string, MessageDefinition> messageDefinitions)
+    private string GenerateMessages(
+        string opcodeName,
+        IReadOnlyDictionary<string, MessageDefinition> messageDefinitions,
+        IReadOnlyDictionary<string, MessageDefinition> allKnownMessages)
     {
         var builder = new StringBuilder();
 
@@ -536,32 +550,63 @@ public sealed class CSharpExporter(
                 {
                     case FieldCollectionType.Repeated:
                     {
-                        if (messageDefinitions.ContainsKey(field.Type))
+                        if (allKnownMessages.ContainsKey(field.Type))
                         {
-                            disposeStatement = $"foreach (var __t in {fieldName}) __t.Dispose();\n            {fieldName}.Clear();";
+                            disposeStatement = $$"""
+                                if ({{fieldName}} != null)
+                                            {
+                                                foreach (var __t in {{fieldName}}) __t?.Dispose();
+                                                {{fieldName}}.Clear();
+                                            }
+                                """;
                         }
                         else
                         {
-                            disposeStatement = $"{fieldName}.Clear();";
+                            disposeStatement = $"{fieldName}?.Clear();";
                         }
                         break;
                     }
                     case FieldCollectionType.Map:
                     {
-                        disposeStatement = messageDefinitions.ContainsKey(field.MapValueType) ? 
-                            $"foreach (var __t in {fieldName}.Values) __t.Dispose();\n            {fieldName}.Clear();" : 
-                            $"{fieldName}.Clear();";
+                        disposeStatement = allKnownMessages.ContainsKey(field.MapValueType) ? $$"""
+                                if ({{fieldName}} != null)
+                                            {
+                                                foreach (var __t in {{fieldName}}.Values) __t?.Dispose();
+                                                {{fieldName}}.Clear();
+                                            }
+                                """ : $"{fieldName}?.Clear();";
                         break;
                     }
                     case FieldCollectionType.RepeatedList:
+                    {
+                        disposeStatement = allKnownMessages.ContainsKey(field.Type) ? $$"""
+                                if ({{fieldName}} != null)
+                                            {
+                                                foreach (var __t in {{fieldName}}) __t?.Dispose();
+                                                {{fieldName}}.Clear();
+                                                {{fieldName}} = null;
+                                            }
+                                """ : $"{fieldName} = null;";
+                        break;
+                    }
                     case FieldCollectionType.RepeatedArray:
                     {
-                        disposeStatement = $"{fieldName} = null;";
+                        disposeStatement = allKnownMessages.ContainsKey(field.Type) ? $$"""
+                                if ({{fieldName}} != null)
+                                            {
+                                                for (var __i = 0; __i < {{fieldName}}.Length; __i++)
+                                                {
+                                                    {{fieldName}}[__i]?.Dispose();
+                                                    {{fieldName}}[__i] = null;
+                                                }
+                                                {{fieldName}} = null;
+                                            }
+                                """ : $"{fieldName} = null;";
                         break;
                     }
                     default:
                     {
-                        disposeStatement = messageDefinitions.ContainsKey(field.Type) ? $$"""
+                        disposeStatement = allKnownMessages.ContainsKey(field.Type) ? $$"""
                                   if ({{fieldName}} != null)
                                               {
                                                   {{fieldName}}.Dispose();
@@ -613,7 +658,7 @@ public sealed class CSharpExporter(
                 switch (field.CollectionType)
                 {
                     case FieldCollectionType.Repeated:
-                        if (messageDefinitions.ContainsKey(field.Type))
+                        if (allKnownMessages.ContainsKey(field.Type))
                         {
                             copyCode.AppendLine($"            other.{fieldName} = new List<{ConvertBaseType(field.Type)}>({fieldName}.Count);");
                             copyCode.AppendLine($"            foreach (var __item in {fieldName}) other.{fieldName}.Add(__item.DeepCopy());");
@@ -624,7 +669,7 @@ public sealed class CSharpExporter(
                         }
                         break;
                     case FieldCollectionType.RepeatedList:
-                        if (messageDefinitions.ContainsKey(field.Type))
+                        if (allKnownMessages.ContainsKey(field.Type))
                         {
                             copyCode.AppendLine($"            other.{fieldName} = {fieldName} == null ? null : new List<{ConvertBaseType(field.Type)}>({fieldName}.Count);");
                             copyCode.AppendLine($"            if ({fieldName} != null) foreach (var __item in {fieldName}) other.{fieldName}.Add(__item.DeepCopy());");
@@ -635,7 +680,7 @@ public sealed class CSharpExporter(
                         }
                         break;
                     case FieldCollectionType.RepeatedArray:
-                        if (messageDefinitions.ContainsKey(field.Type))
+                        if (allKnownMessages.ContainsKey(field.Type))
                         {
                             copyCode.AppendLine($"            other.{fieldName} = {fieldName} == null ? null : new {ConvertBaseType(field.Type)}[{fieldName}.Length];");
                             copyCode.AppendLine($"            if ({fieldName} != null) for (var __i = 0; __i < {fieldName}.Length; __i++) other.{fieldName}[__i] = {fieldName}[__i]?.DeepCopy();");
@@ -647,7 +692,7 @@ public sealed class CSharpExporter(
                         break;
                     case FieldCollectionType.Map:
                         copyCode.AppendLine($"            other.{fieldName} = new Dictionary<{ConvertBaseType(field.MapKeyType)}, {ConvertBaseType(field.MapValueType)}>({fieldName}.Count);");
-                        if (messageDefinitions.ContainsKey(field.MapValueType))
+                        if (allKnownMessages.ContainsKey(field.MapValueType))
                         {
                             copyCode.AppendLine($"            foreach (var __pair in {fieldName}) other.{fieldName}.Add(__pair.Key, __pair.Value.DeepCopy());");
                         }
@@ -657,7 +702,7 @@ public sealed class CSharpExporter(
                         }
                         break;
                     default:
-                        copyCode.AppendLine($"            other.{fieldName} = {(messageDefinitions.ContainsKey(field.Type) ? $"{fieldName}?.DeepCopy()" : fieldName)};");
+                        copyCode.AppendLine($"            other.{fieldName} = {(allKnownMessages.ContainsKey(field.Type) ? $"{fieldName}?.DeepCopy()" : fieldName)};");
                         break;
                 }
             }

@@ -154,9 +154,12 @@ namespace Fantasy.Scheduler
                             
                                         switch (protocol)
                                         {
+                                            case OpCodeType.OuterCustomRouteMessage:
                                             case OpCodeType.OuterCustomRouteRequest:
-                                            case OpCodeType.OuterAddressableRequest:
                                             case OpCodeType.OuterAddressableMessage:
+                                            case OpCodeType.OuterAddressableRequest:
+                                            case OpCodeType.OuterRoamingMessage:
+                                            case OpCodeType.OuterRoamingRequest:
                                             {
                                                 Scene.MessageDispatcherComponent.FailRouteResponse(session, packInfo.ProtocolCode, InnerErrorCode.ErrNotFoundRoute, packInfo.RpcId);
                                                 return;

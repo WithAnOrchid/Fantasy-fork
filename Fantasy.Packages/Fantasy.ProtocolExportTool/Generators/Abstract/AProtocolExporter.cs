@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Fantasy.Network;
@@ -10,13 +12,18 @@ using Fantasy.ProtocolExportTool.Generators;
 using Fantasy.ProtocolExportTool.Generators.Parsers;
 using Fantasy.ProtocolExportTool.Generators.Validators;
 using Fantasy.ProtocolExportTool.Models;
-using Fantasy.ProtocolExportTool.Services;
 using Spectre.Console;
 
 namespace Fantasy.ProtocolExportTool.Abstract;
 
-public abstract partial class AProtocolExporter(string protocolDirectory, string clientDirectory, string serverDirectory,
-    OpCodeCacheSession opCodeCache, ProtocolExportType protocolExportType)
+public abstract partial class AProtocolExporter(
+    string protocolDirectory,
+    string clientDirectory,
+    string serverDirectory,
+    OpCodeAllocationSettings opCodeAllocation,
+    bool splitOuterMessagesByFile,
+    Dictionary<uint, string> sharedUsedCodes,
+    ProtocolExportType protocolExportType)
 {
     private readonly ConcurrentBag<string> _errors = new();
     private readonly Dictionary<string, int> _routeTypes = new();
@@ -33,7 +40,9 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
     
     private readonly List<OpcodeInfo> _outerOpcode = [];
     private readonly List<OpcodeInfo> _innerOpcode = [];
-    private readonly OpCodeCacheSession _opCodeCache = opCodeCache ?? throw new ArgumentNullException(nameof(opCodeCache));
+    private readonly OpCodeAllocationSettings _opCodeAllocation = opCodeAllocation ?? new OpCodeAllocationSettings();
+    private readonly Dictionary<uint, string> _sharedUsedCodes = sharedUsedCodes ?? new Dictionary<uint, string>();
+    private string _outerProtocolHash = string.Empty;
     
     protected readonly string ProtocolDirectory = NormalizePath(protocolDirectory);
     protected readonly string ClientDirectory = NormalizeOptionalPath(clientDirectory);
@@ -143,7 +152,7 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
     {
         // AnsiConsole.MarkupLine($"[cyan]Generating {_outerOpcode.Count} Outer Opcode...[/]");
         
-        var template = GenerateOuterOpcode(_outerOpcode);
+        var template = GenerateOuterOpcode(_outerOpcode, _outerProtocolHash);
         
         if (template == string.Empty)
         {
@@ -201,38 +210,130 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
 
     public async Task GenerateOuterMessageAsync()
     {
-        // AnsiConsole.MarkupLine($"[cyan]Generating {_outerMessages.Count} Outer messages...[/]");
-
-        var template = GenerateOuterMessages(_outerNamespaces, _outerMessages);
-        
-        if (template == string.Empty)
+        if (_outerMessages.Count == 0)
         {
             return;
         }
-        
+
+        if (!splitOuterMessagesByFile)
+        {
+            var template = GenerateOuterMessages(_outerNamespaces, _outerMessages, _outerMessages);
+            if (template == string.Empty)
+            {
+                return;
+            }
+
+            if (protocolExportType.HasFlag(ProtocolExportType.Server))
+            {
+                await WriteGeneratedFileAndCleanOuterFilesAsync(ServerDirectory, "OuterMessage.cs", template, keepSingleFile: true);
+            }
+
+            if (protocolExportType.HasFlag(ProtocolExportType.Client))
+            {
+                await WriteGeneratedFileAndCleanOuterFilesAsync(ClientDirectory, "OuterMessage.cs", template, keepSingleFile: true);
+            }
+
+            return;
+        }
+
+        var modules = _outerMessages.Values
+            .GroupBy(message => ResolveOuterModuleName(message.SourceFilePath), StringComparer.Ordinal)
+            .OrderBy(group => group.Key, StringComparer.Ordinal)
+            .ToList();
+
+        var generatedFileNames = new HashSet<string>(StringComparer.Ordinal);
+        var renderedModules = new List<(string FileName, string Content)>(modules.Count);
+
+        foreach (var moduleGroup in modules)
+        {
+            var fileName = $"OuterMessage.{moduleGroup.Key}.cs";
+            var moduleMessages = moduleGroup
+                .OrderBy(message => message.SourceLineNumber)
+                .ThenBy(message => message.Name, StringComparer.Ordinal)
+                .ToDictionary(message => message.Name, message => message, StringComparer.Ordinal);
+            var template = GenerateOuterMessages(_outerNamespaces, moduleMessages, _outerMessages);
+            if (template == string.Empty)
+            {
+                continue;
+            }
+
+            generatedFileNames.Add(fileName);
+            renderedModules.Add((fileName, template));
+        }
+
         if (protocolExportType.HasFlag(ProtocolExportType.Server))
         {
-            if (!Directory.Exists(ServerDirectory))
-            {
-                Directory.CreateDirectory(ServerDirectory);
-            }
-            
-            var filePath = Path.Combine(ServerDirectory, "OuterMessage.cs");
-            await File.WriteAllTextAsync(filePath, template);
-            // AnsiConsole.MarkupLine($"[green]Generated OuterMessage.cs at {filePath}[/]");
+            await WriteSplitOuterFilesAsync(ServerDirectory, renderedModules, generatedFileNames);
         }
 
         if (protocolExportType.HasFlag(ProtocolExportType.Client))
         {
-            if (!Directory.Exists(ClientDirectory))
-            {
-                Directory.CreateDirectory(ClientDirectory);
-            }
-            
-            var filePath = Path.Combine(ClientDirectory, "OuterMessage.cs");
-            await File.WriteAllTextAsync(filePath, template);
-            // AnsiConsole.MarkupLine($"[green]Generated OuterMessage.cs at {filePath}[/]");
+            await WriteSplitOuterFilesAsync(ClientDirectory, renderedModules, generatedFileNames);
         }
+    }
+
+    private static async Task WriteGeneratedFileAndCleanOuterFilesAsync(
+        string targetDirectory,
+        string fileName,
+        string content,
+        bool keepSingleFile)
+    {
+        if (!Directory.Exists(targetDirectory))
+        {
+            Directory.CreateDirectory(targetDirectory);
+        }
+
+        foreach (var staleFile in Directory.GetFiles(targetDirectory, "OuterMessage.*.cs", SearchOption.TopDirectoryOnly))
+        {
+            File.Delete(staleFile);
+        }
+
+        if (keepSingleFile)
+        {
+            await File.WriteAllTextAsync(Path.Combine(targetDirectory, fileName), content);
+        }
+    }
+
+    private static async Task WriteSplitOuterFilesAsync(
+        string targetDirectory,
+        IReadOnlyList<(string FileName, string Content)> renderedModules,
+        IReadOnlySet<string> expectedFileNames)
+    {
+        if (!Directory.Exists(targetDirectory))
+        {
+            Directory.CreateDirectory(targetDirectory);
+        }
+
+        var monolithicPath = Path.Combine(targetDirectory, "OuterMessage.cs");
+        if (File.Exists(monolithicPath))
+        {
+            File.Delete(monolithicPath);
+        }
+
+        foreach (var existingSplit in Directory.GetFiles(targetDirectory, "OuterMessage.*.cs", SearchOption.TopDirectoryOnly))
+        {
+            var existingName = Path.GetFileName(existingSplit);
+            if (!expectedFileNames.Contains(existingName))
+            {
+                File.Delete(existingSplit);
+            }
+        }
+
+        foreach (var (fileName, content) in renderedModules)
+        {
+            await File.WriteAllTextAsync(Path.Combine(targetDirectory, fileName), content);
+        }
+    }
+
+    private static string ResolveOuterModuleName(string sourceFilePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourceFilePath))
+        {
+            return "Common";
+        }
+
+        var moduleName = Path.GetFileNameWithoutExtension(sourceFilePath).Trim();
+        return string.IsNullOrEmpty(moduleName) ? "Common" : moduleName;
     }
 
     public async Task GenerateInnerMessageAsync()
@@ -345,9 +446,12 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
 
     protected abstract string GenerateRouteTypes(IReadOnlyDictionary<string, int> routeTypes);
     protected abstract string GenerateRoamingTypes(IReadOnlyDictionary<string, int> roamingTypes);
-    protected abstract string GenerateOuterOpcode(IReadOnlyList<OpcodeInfo> opcodeInfos);
+    protected abstract string GenerateOuterOpcode(IReadOnlyList<OpcodeInfo> opcodeInfos, string outerProtocolHash);
     protected abstract string GenerateInnerOpcode(IReadOnlyList<OpcodeInfo> opcodeInfos);
-    protected abstract string GenerateOuterMessages(IReadOnlySet<string> outerNamespaces, IReadOnlyDictionary<string, MessageDefinition> messageDefinitions);
+    protected abstract string GenerateOuterMessages(
+        IReadOnlySet<string> outerNamespaces,
+        IReadOnlyDictionary<string, MessageDefinition> messageDefinitions,
+        IReadOnlyDictionary<string, MessageDefinition> allKnownMessages);
     protected abstract string GenerateInnerMessages(IReadOnlySet<string> innerNamespaces, IReadOnlyDictionary<string, MessageDefinition> messageDefinitions);
     protected abstract string GenerateOuterMessageHelper(IReadOnlyDictionary<string, MessageDefinition> messageDefinitions);
     protected abstract string GenerateOuterEnums(IReadOnlyList<EnumDefinition> enumDefinitions);
@@ -461,6 +565,7 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
     public void ParseAndValidateOuterProtocols()
     {
         ParseAndValidateProtocols("Outer", _outerOpcode, _outerNamespaces, _outerMessages, _outerEnums);
+        _outerProtocolHash = ComputeOuterProtocolHash(_outerMessages, _outerEnums);
     }
 
     public void ParseAndValidateInnerProtocols()
@@ -472,7 +577,7 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
     {
         var validator = new ProtocolValidator();
         var isOuter = protocol.Equals("Outer", StringComparison.OrdinalIgnoreCase);
-        var opCodeGenerator = new OpCodeGenerator(isOuter, _opCodeCache.Codes, _opCodeCache.CodeOwners);
+        var opCodeGenerator = new OpCodeGenerator(isOuter, _opCodeAllocation, _sharedUsedCodes);
 
         // 1. 解析所有文件
         foreach (var (filePath, fileLines) in ReadProtocolFilesLinesWithPath(protocol))
@@ -515,9 +620,16 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
             {
                 continue;
             }
-            
-            messageDefinition.OpCode = opCodeGenerator.Generate(messageDefinition);
-            opcodeInfo.Add(messageDefinition.OpCode);
+
+            try
+            {
+                messageDefinition.OpCode = opCodeGenerator.Generate(messageDefinition);
+                opcodeInfo.Add(messageDefinition.OpCode);
+            }
+            catch (InvalidOperationException ex)
+            {
+                _errors.Add($"[red]{Markup.Escape(ex.Message)}[/]");
+            }
         }
         
         // 3. 验证所有Enum
@@ -531,11 +643,54 @@ public abstract partial class AProtocolExporter(string protocolDirectory, string
         {
             _errors.Add(error);
         }
+    }
 
-        foreach (var pair in opCodeGenerator.AssignedCodes)
+    private static string ComputeOuterProtocolHash(
+        IReadOnlyDictionary<string, MessageDefinition> outerMessages,
+        IReadOnlyList<EnumDefinition> outerEnums)
+    {
+        var canonical = new StringBuilder();
+        canonical.Append("outer-protocol-v1\n");
+
+        foreach (var message in outerMessages.Values.OrderBy(m => m.Name, StringComparer.Ordinal))
         {
-            _opCodeCache.Assign(pair.Key, pair.Value);
+            canonical.Append("M|")
+                .Append(message.Name).Append('|')
+                .Append(message.InterfaceType).Append('|')
+                .Append(message.OpCode?.Code ?? 0).Append('|')
+                .Append(message.ResponseType ?? string.Empty).Append('|')
+                .Append(message.CustomRouteType ?? string.Empty).Append('|')
+                .Append(message.ErrorCodeIndex).Append('\n');
+
+            foreach (var field in message.Fields
+                         .Where(f => f.CustomTextLine == null)
+                         .OrderBy(f => f.KeyIndex))
+            {
+                canonical.Append("F|")
+                    .Append(field.KeyIndex).Append('|')
+                    .Append(field.Name).Append('|')
+                    .Append(field.CollectionType).Append('|')
+                    .Append(field.Type).Append('|')
+                    .Append(field.MapKeyType).Append('|')
+                    .Append(field.MapValueType).Append('\n');
+            }
         }
+
+        foreach (var @enum in outerEnums.OrderBy(e => e.Name, StringComparer.Ordinal))
+        {
+            canonical.Append("E|").Append(@enum.Name).Append('\n');
+            foreach (var value in @enum.Values
+                         .OrderBy(v => v.Value)
+                         .ThenBy(v => v.Name, StringComparer.Ordinal))
+            {
+                canonical.Append("V|")
+                    .Append(value.Name).Append('|')
+                    .Append(value.Value).Append('\n');
+            }
+        }
+
+        var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(canonical.ToString()));
+        return Convert.ToHexString(hashBytes).ToLowerInvariant();
     }
     
     private IEnumerable<(string FilePath, string[] Lines)> ReadProtocolFilesLinesWithPath(string protocolDir)
