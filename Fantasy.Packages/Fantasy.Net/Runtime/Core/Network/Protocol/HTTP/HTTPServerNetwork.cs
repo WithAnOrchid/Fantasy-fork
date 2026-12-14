@@ -141,10 +141,7 @@ namespace Fantasy.Network.HTTP
             // 添加所有程序集的控制器部件
             foreach (var assemblyManifest in AssemblyManifest.GetAssemblyManifest)
             {
-                if (assemblyManifest.Assembly != null && !assemblyManifest.Assembly.IsCollectible)
-                {
-                    mvcBuilder.AddApplicationPart(assemblyManifest.Assembly);
-                }
+                mvcBuilder.AddApplicationPart(assemblyManifest.Assembly);
             }
             
             var app = builder.Build();

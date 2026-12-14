@@ -54,16 +54,8 @@ public static class Entry
     /// </summary>
     public static async FTask Start(ILog log = null)
     {
-        // 初始化：通过调度泵推进直到完成，避免 Initialize 的 async 状态机及其迭代枚举器挂在主循环调用栈底。
-        var initializeTask = Initialize(log);
-
-        while (!initializeTask.IsCompleted)
-        {
-            ThreadScheduler.Update();
-            Thread.Sleep(1);
-        }
-
-        await initializeTask;
+        // 初始化
+        await Initialize(log);
 
         try
         {
@@ -85,15 +77,7 @@ public static class Entry
             
             // 所有Process和Scene启动成功后，
             // 才能向Control Center注册服务实例。
-            var startServiceDiscoveryTask = StartServiceDiscovery();
-
-            while (!startServiceDiscoveryTask.IsCompleted)
-            {
-                ThreadScheduler.Update();
-                Thread.Sleep(1);
-            }
-
-            await startServiceDiscoveryTask;
+            await StartServiceDiscovery();
         }
         catch
         {
