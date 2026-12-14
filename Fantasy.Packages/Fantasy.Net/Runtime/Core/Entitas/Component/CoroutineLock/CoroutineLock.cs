@@ -159,11 +159,6 @@ namespace Fantasy.Async
         }
 
         /// <summary>
-        /// 当前被持有的锁队列Id个数。只能在所属Scene的线程上读取，写这些状态的也是这个线程。
-        /// </summary>
-        public int HeldKeyCount => _queue.Count;
-
-        /// <summary>
         /// 观察一个锁队列Id此刻的状态：是否被持有、排队等待的个数、队首等待者的标记与超时时间。
         /// 交回的是一份值拷贝，不交出队列与等待者。只能在所属Scene的线程上调用，写这些状态的也是这个线程。
         /// </summary>
