@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Threading;
 using Fantasy.Entitas;
 
 #pragma warning disable CS8618 // Non-nullable field must contain a non-null value when exiting constructor. Consider declaring as nullable.
@@ -67,6 +68,25 @@ namespace Fantasy.Async
         /// </returns>
         public FTask<WaitCoroutineLock> Wait(long lockDuty, long waitForId, string tag = null, int time = 30000)
         {
+            return Wait(lockDuty, waitForId, CancellationToken.None, tag, time);
+        }
+
+        /// <summary>
+        /// 请求一个协程锁，并支持在排队等待期间响应取消令牌。
+        /// 调用时令牌已经取消，直接抛出OperationCanceledException，不占锁；
+        /// 排队期间取消，这个等待者退出队列并抛出OperationCanceledException，后面的等待者照常按顺序拿到锁；
+        /// 已经拿到的锁不受取消影响，仍然通过Dispose来解除。
+        /// </summary>
+        /// <param name="lockDuty">锁职责</param>
+        /// <param name="waitForId">锁队列Id</param>
+        /// <param name="cancellationToken">取消令牌；拿到锁之后再取消，不影响已经持有的锁。</param>
+        /// <param name="tag">当某些锁超时，需要一个标记来方便排查问题，正常的情况下这个默认为null就可以。</param>
+        /// <param name="time">设置锁的超时时间，让超过设置的时间会触发超时，保证锁不会因为某一个锁一直不解锁导致卡住的问题。</param>
+        /// <returns>
+        /// 返回的WaitCoroutineLock通过Dispose来解除这个锁、建议用using来保住这个锁。
+        /// </returns>
+        public FTask<WaitCoroutineLock> Wait(long lockDuty, long waitForId, CancellationToken cancellationToken, string tag = null, int time = 30000)
+        {
             if (!_coroutineLocks.TryGetValue(lockDuty, out var coroutineLock))
             {
                 coroutineLock = _coroutineLockPool.Rent();
@@ -74,7 +94,7 @@ namespace Fantasy.Async
                 _coroutineLocks.Add(lockDuty, coroutineLock);
             }
 
-            return coroutineLock.Wait(waitForId, tag, time);
+            return coroutineLock.Wait(waitForId, cancellationToken, tag, time);
         }
 
         /// <summary>
