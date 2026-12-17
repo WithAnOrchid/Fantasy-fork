@@ -169,17 +169,19 @@ public sealed class TerminusComponent : Entity
         }
 
         _isClosed = true;
-        var roamingIds = _terminals.Keys.ToArray();
+        var terminals = _terminals.Values.ToArray();
 
         try
         {
-            foreach (var roamingId in roamingIds)
+            foreach (var terminus in terminals)
             {
+                var roamingId = terminus.Id;
+
                 try
                 {
                     await RemoveTerminusAsync(
                         DisposeTerminusType.UnLink,
-                        roamingId,
+                        terminus,
                         true);
                 }
                 catch (Exception e)
@@ -301,24 +303,21 @@ public sealed class TerminusComponent : Entity
     }
 
     /// <summary>
-    /// 从索引中同步移除 Terminus，并按需触发销毁。
+    /// 回滚传送注册：索引里登记的仍是这个 Terminus 时，同步移出并销毁它。
     /// </summary>
-    /// <remarks>该入口用于传送注册失败时的本地回滚，不发布异步离开事件。</remarks>
-    /// <param name="roamingId">要移除的业务漫游身份。</param>
-    /// <param name="isDispose">是否同时销毁 Terminus。</param>
-    internal void Remove(long roamingId, bool isDispose)
+    /// <remarks>
+    /// 该入口用于传送注册失败时的本地回滚，不发布异步离开事件。索引里已是同一 roamingId 的另一个 Terminus
+    /// （或已被别处移出）时什么都不做，由正在移出它的那一处负责收尾。
+    /// </remarks>
+    /// <param name="terminus">要回滚的 Terminus。</param>
+    internal void Remove(Terminus terminus)
     {
-        if (!_terminals.Remove(roamingId, out var terminus))
+        if (!RemoveFromIndex(terminus))
         {
             return;
         }
 
-        if (!isDispose || terminus.IsDisposeTerminus)
-        {
-            return;
-        }
-
-        if (terminus.IsDisposed)
+        if (terminus.IsDisposeTerminus || terminus.IsDisposed)
         {
             return;
         }
@@ -327,14 +326,18 @@ public sealed class TerminusComponent : Entity
     }
 
     /// <summary>
-    /// 从索引中移除 Terminus，发布离开事件，并按需完成异步销毁。
+    /// 索引里登记的仍是这个 Terminus 时移出它，发布离开事件，并按需完成异步销毁。
     /// </summary>
+    /// <remarks>
+    /// 同一 roamingId 可能已由新的 Link 登记了另一个 Terminus；这时什么都不做，不发事件、不销毁，
+    /// 所以一个 Terminus 的离开事件只由第一次把它移出索引的那一处发布。
+    /// </remarks>
     /// <param name="disposeTerminusType">Terminus 离开当前 Scene 的原因。</param>
-    /// <param name="roamingId">要移除的业务漫游身份。</param>
+    /// <param name="terminus">要移出的 Terminus。</param>
     /// <param name="isDispose">是否在事件发布后销毁 Terminus。</param>
-    internal async FTask RemoveTerminusAsync(DisposeTerminusType disposeTerminusType, long roamingId, bool isDispose)
+    internal async FTask RemoveTerminusAsync(DisposeTerminusType disposeTerminusType, Terminus terminus, bool isDispose)
     {
-        if (!_terminals.Remove(roamingId, out var terminus))
+        if (!RemoveFromIndex(terminus))
         {
             return;
         }
@@ -354,6 +357,22 @@ public sealed class TerminusComponent : Entity
                 await terminus.DisposeAsync(disposeTerminusType);
             }
         }
+    }
+
+    /// <summary>
+    /// 只在索引里按 roamingId 登记的正是 <paramref name="terminus"/> 本身时移出它。
+    /// </summary>
+    /// <param name="terminus">要移出的 Terminus。</param>
+    /// <returns>移出了它返回 <see langword="true"/>；索引里没有它（同一 roamingId 是另一个或没有）返回 <see langword="false"/>。</returns>
+    private bool RemoveFromIndex(Terminus terminus)
+    {
+        if (!_terminals.TryGetValue(terminus.Id, out var registered) || !ReferenceEquals(registered, terminus))
+        {
+            return false;
+        }
+
+        _terminals.Remove(terminus.Id);
+        return true;
     }
 }
 #endif

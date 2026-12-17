@@ -29,7 +29,7 @@ internal sealed class I_UnLinkRoamingRequestHandler : AddressRPC<Scene, I_UnLink
         
         await scene.TerminusComponent.RemoveTerminusAsync(
             DisposeTerminusType.UnLink,
-            request.RoamingId,
+            terminus,
             request.DisposeRoaming);
     }
 }

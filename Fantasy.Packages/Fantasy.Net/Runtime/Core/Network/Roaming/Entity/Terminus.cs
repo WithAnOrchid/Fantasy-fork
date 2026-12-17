@@ -101,7 +101,7 @@ public sealed partial class Terminus : Entity
 
         try
         {
-            await Scene.TerminusComponent.RemoveTerminusAsync(disposeTerminusType, Id, false);
+            await Scene.TerminusComponent.RemoveTerminusAsync(disposeTerminusType, this, false);
         }
         finally
         {
@@ -377,7 +377,7 @@ public sealed partial class Terminus : Entity
             // 若源端仍在则清理源 Scene 中的副本。
             if (!IsDisposed && !IsDisposeTerminus && Scene != null)
             {
-                await Scene.TerminusComponent.RemoveTerminusAsync(DisposeTerminusType.Transfer, Id, true);
+                await Scene.TerminusComponent.RemoveTerminusAsync(DisposeTerminusType.Transfer, this, true);
             }
         }
         catch (Exception e)
