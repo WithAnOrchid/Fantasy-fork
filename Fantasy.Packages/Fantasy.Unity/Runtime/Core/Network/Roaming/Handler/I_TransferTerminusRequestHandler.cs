@@ -38,14 +38,14 @@ internal sealed class I_TransferTerminusRequestHandler : AddressRPC<Scene, I_Tra
             if (response.ErrorCode != 0)
             {
                 // 提交新地址失败时回滚目标端，源端收到错误后会恢复旧路由。
-                scene.TerminusComponent.Remove(request.Terminus.Id, true);
+                scene.TerminusComponent.Remove(request.Terminus);
             }
         }
         catch (Exception e)
         {
             Log.Error(e);
             response.ErrorCode = InnerErrorCode.ErrTransfer;
-            scene.TerminusComponent.Remove(request.Terminus.Id, true);
+            scene.TerminusComponent.Remove(request.Terminus);
         }
     }
 }
