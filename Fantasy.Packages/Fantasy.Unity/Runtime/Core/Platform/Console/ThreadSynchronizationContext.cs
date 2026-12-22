@@ -8,7 +8,12 @@ namespace Fantasy
     {
         private Action _actionHandler;
         private readonly Queue<Action> _queue = new();
-        
+
+        /// <summary>
+        /// 是否还有排着没执行的逻辑
+        /// </summary>
+        internal bool HasPending => _queue.Count > 0;
+
         public void Update()
         {
             while (_queue.TryDequeue(out _actionHandler))

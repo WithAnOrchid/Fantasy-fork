@@ -153,6 +153,12 @@ namespace Fantasy
                                 scene.IsDisposed ||
                                 _removedScenes.ContainsKey(scene))
                             {
+                                // 与 MultiThreadScheduler 相同：关闭这一步里新排进来的也执行完。
+                                while (sceneThreadSynchronizationContext.HasPending)
+                                {
+                                    sceneThreadSynchronizationContext.Update();
+                                }
+
                                 continue;
                             }
                             
@@ -173,7 +179,10 @@ namespace Fantasy
                     }
                     
                     // 先停止线程后再如队列，避免同一个Scene多次重复执行
-                    Thread.Sleep(1);
+                    if (scene.ThreadSynchronizationContext is not { HasPending: true })
+                    {
+                        Thread.Sleep(1);
+                    }
                     
                     if (!scene.IsDisposed && !_removedScenes.ContainsKey(scene))
                     {

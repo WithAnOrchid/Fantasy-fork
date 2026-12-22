@@ -113,6 +113,12 @@ namespace Fantasy
                     // 必须重新检查，不能继续调用已经销毁的 Scene。
                     if (cancellationToken.IsCancellationRequested || scene.IsDisposed)
                     {
+                        // 关闭这一步里新排进来的也执行完再退出线程，否则等它们答复的一方只能等到超时。
+                        while (sceneThreadSynchronizationContext.HasPending)
+                        {
+                            sceneThreadSynchronizationContext.Update();
+                        }
+
                         return;
                     }
                     
@@ -124,7 +130,10 @@ namespace Fantasy
                 }
                 finally
                 {
-                    Thread.Sleep(1);
+                    if (!sceneThreadSynchronizationContext.HasPending)
+                    {
+                        Thread.Sleep(1);
+                    }
                 }
             }
         }
