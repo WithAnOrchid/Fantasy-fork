@@ -47,7 +47,7 @@ namespace Fantasy.Network.TCP
         private long _maxPendingSendBytes;
         private long _maxPendingSendAgeMs;
         private readonly Socket _socket;
-        private readonly ANetwork _network;
+        private readonly TCPServerNetwork _network;
         private readonly Pipe _pipe = new Pipe();
         private readonly SocketAsyncEventArgs _sendArgs;
         private readonly ReadOnlyMemoryPacketParser _packetParser;
@@ -90,20 +90,11 @@ namespace Fantasy.Network.TCP
         /// </summary>
         public long MaxPendingSendAgeMs => _maxPendingSendAgeMs;
 
-        public TCPServerNetworkChannel(ANetwork network, Socket socket, uint id) : base(network, id, socket.RemoteEndPoint)
+        public TCPServerNetworkChannel(TCPServerNetwork network, Socket socket, uint id) : base(network, id, socket.RemoteEndPoint)
         {
             _socket = socket;
             _network = network;
-
-            if (network is TCPServerNetwork tcpServerNetwork)
-            {
-                (_maxPendingSendBytes, _maxPendingSendAgeMs) = tcpServerNetwork.ResolveSendBackpressureLimits();
-            }
-            else if (network.NetworkTarget == NetworkTarget.Outer)
-            {
-                _maxPendingSendBytes = ProgramDefine.OuterTcpMaxPendingSendBytes;
-                _maxPendingSendAgeMs = ProgramDefine.OuterTcpMaxPendingSendAgeMs;
-            }
+            (_maxPendingSendBytes, _maxPendingSendAgeMs) = network.ResolveSendBackpressureLimits();
 
             try
             {
@@ -137,6 +128,14 @@ namespace Fantasy.Network.TCP
         public override void Dispose()
         {
             if (IsDisposed || _isInnerDispose)
+            {
+                return;
+            }
+
+            // 说完原因就断开时，那句话还排着，先发出去再断。发送失败会在里面走完断开。
+            Flush();
+
+            if (_isInnerDispose)
             {
                 return;
             }
@@ -419,13 +418,42 @@ namespace Fantasy.Network.TCP
             _sendBuffers.Enqueue(new PendingSendEntry(packed, packetBytes, now));
             _pendingSendBytes = candidatePendingBytes;
 
-            if (!_isSending)
+            // 排在后面的已经登记过；正在等系统发完的，发完时会接着发。
+            if (!_isSending && _sendBuffers.Count == 1)
             {
-                Send();
+                _network.FlushAtEndOfUpdate(this);
             }
         }
         
-        private void Send()
+        /// <summary>
+        /// 取出下一次交给系统的字节：最早的一条，后面的按先后接进它的缓冲，装不下为止。排着的缓冲都归本通道所有。
+        /// </summary>
+        private bool TryTakeNext(out PendingSendEntry entry)
+        {
+            if (!_sendBuffers.TryDequeue(out entry))
+            {
+                return false;
+            }
+
+            var buffer = entry.Buffer;
+            var byteCount = entry.ByteCount;
+
+            while (_sendBuffers.TryPeek(out var next) && byteCount + next.ByteCount <= buffer.Capacity)
+            {
+                _sendBuffers.Dequeue();
+                buffer.Write(next.Buffer.GetBuffer(), 0, next.ByteCount);
+                byteCount += next.ByteCount;
+                ReturnMemoryStream(next.Buffer);
+            }
+
+            entry = new PendingSendEntry(buffer, byteCount, entry.EnqueuedAtMs);
+            return true;
+        }
+
+        /// <summary>
+        /// 把排着的消息发出去。出错时 _isSending 保持为真再断开，断开前的那次 Flush 就不会对坏掉的连接再试。
+        /// </summary>
+        internal void Flush()
         {
             if (_isSending || IsDisposed || _isInnerDispose)
             {
@@ -434,7 +462,7 @@ namespace Fantasy.Network.TCP
             
             _isSending = true;
 
-            while (_sendBuffers.TryDequeue(out var entry))
+            while (TryTakeNext(out var entry))
             {
                 var memoryStreamBuffer = entry.Buffer;
                 _inFlightBytes = entry.ByteCount;
@@ -459,7 +487,6 @@ namespace Fantasy.Network.TCP
                         if (_sendArgs.SocketError != SocketError.Success)
                         {
                             CompleteInFlightSend(memoryStreamBuffer);
-                            _isSending = false;
                             Dispose();
                             return;
                         }
@@ -468,7 +495,6 @@ namespace Fantasy.Network.TCP
                         if (sent == 0)
                         {
                             CompleteInFlightSend(memoryStreamBuffer);
-                            _isSending = false;
                             Dispose();
                             return;
                         }
@@ -478,7 +504,6 @@ namespace Fantasy.Network.TCP
                     catch
                     {
                         CompleteInFlightSend(memoryStreamBuffer);
-                        _isSending = false;
                         Dispose();
                         return;
                     }
@@ -558,7 +583,6 @@ namespace Fantasy.Network.TCP
                 {
                     synchronizationContext.Post(() =>
                     {
-                        _isSending = false;
                         CompleteInFlightSend(memoryStreamBuffer);
                         Dispose();
                     });
@@ -590,7 +614,6 @@ namespace Fantasy.Network.TCP
                     {
                         synchronizationContext.Post(() =>
                         {
-                            _isSending = false;
                             CompleteInFlightSend(memoryStreamBuffer);
                             Dispose();
                         });
@@ -618,7 +641,7 @@ namespace Fantasy.Network.TCP
                     if (_sendBuffers.Count > 0)
                     {
                         _isSending = false;
-                        Send();
+                        Flush();
                     }
                     else
                     {
@@ -635,7 +658,6 @@ namespace Fantasy.Network.TCP
             synchronizationContext.Post(() =>
             {
                 CompleteInFlightSend(memoryStreamBuffer);
-                _isSending = false;
                 Dispose();
             });
         }

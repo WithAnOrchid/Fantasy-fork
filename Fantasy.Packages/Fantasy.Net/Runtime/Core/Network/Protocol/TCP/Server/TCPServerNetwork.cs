@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using Fantasy.Entitas.Interface;
 using Fantasy.Helper;
 using Fantasy.Network.Interface;
 #pragma warning disable CS1591 // Missing XML comment for publicly visible type or member
@@ -15,12 +16,22 @@ using Fantasy.Network.Interface;
 
 namespace Fantasy.Network.TCP
 {
+    internal sealed class TCPServerNetworkUpdateSystem : UpdateSystem<TCPServerNetwork>
+    {
+        protected override void Update(TCPServerNetwork self)
+        {
+            self.FlushChannels();
+        }
+    }
+
     public sealed class TCPServerNetwork : ANetwork
     {
         private Random _random;
         private Socket _socket;
         private SocketAsyncEventArgs _acceptAsync;
         private readonly Dictionary<uint, INetworkChannel> _connectionChannel = new Dictionary<uint, INetworkChannel>();
+        // 这一圈里有消息要发的通道。
+        private readonly List<TCPServerNetworkChannel> _channelsToFlush = new List<TCPServerNetworkChannel>();
 
         /// <summary>
         /// 可选的每连接待发送字节硬上限覆写；为 null 时外网使用 <see cref="ProgramDefine.OuterTcpMaxPendingSendBytes"/>，内网默认不限。
@@ -64,6 +75,27 @@ namespace Fantasy.Network.TCP
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// 登记一个通道，Scene 这一圈结束时把它排着的消息发出去。
+        /// </summary>
+        internal void FlushAtEndOfUpdate(TCPServerNetworkChannel channel)
+        {
+            _channelsToFlush.Add(channel);
+        }
+
+        /// <summary>
+        /// Scene 每一圈调用一次：每个通道这一圈攒下的消息拼起来发，一条消息不再各占一次系统调用。
+        /// </summary>
+        internal void FlushChannels()
+        {
+            for (var i = 0; i < _channelsToFlush.Count; i++)
+            {
+                _channelsToFlush[i].Flush();
+            }
+
+            _channelsToFlush.Clear();
         }
 
         internal (long MaxPendingSendBytes, long MaxPendingSendAgeMs) ResolveSendBackpressureLimits()
