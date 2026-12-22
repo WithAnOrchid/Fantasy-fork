@@ -8,7 +8,15 @@ namespace Fantasy
     {
         private Action _actionHandler;
         private readonly Queue<Action> _queue = new();
-        
+
+        /// <summary>
+        /// 是否还有排着没执行的逻辑
+        /// </summary>
+        internal bool HasPending => _queue.Count > 0;
+
+        /// <summary>
+        /// 执行到没有排着的逻辑为止。由宿主自己逐帧调用，与 Unity 那份相同：留到下一次调用就是多等一帧。
+        /// </summary>
         public void Update()
         {
             while (_queue.TryDequeue(out _actionHandler))

@@ -97,26 +97,30 @@ namespace Fantasy
             var sceneThreadSynchronizationContext = scene.ThreadSynchronizationContext;
             SynchronizationContext.SetSynchronizationContext(sceneThreadSynchronizationContext);
 
-            while (!cancellationToken.IsCancellationRequested)
+            while (true)
             {
                 try
                 {
-                    if (scene.IsDisposed)
-                    {
-                        Remove(scene);
-                        return;
-                    }
-
                     sceneThreadSynchronizationContext.Update();
                     
                     // 同步上下文中可能刚刚执行了 Scene.Close/Dispose。
                     // 必须重新检查，不能继续调用已经销毁的 Scene。
-                    if (cancellationToken.IsCancellationRequested || scene.IsDisposed)
+                    if (!IsClosed())
                     {
+                        scene.Update();
+                    }
+
+                    // 唯一的出口。Scene 可能关在上面任何一步里（投递的逻辑、定时器、UpdateSystem），
+                    // 还排着的执行完再退出线程，否则等它们答复的一方只能等到超时。
+                    if (IsClosed())
+                    {
+                        while (sceneThreadSynchronizationContext.HasPending)
+                        {
+                            sceneThreadSynchronizationContext.Update();
+                        }
+
                         return;
                     }
-                    
-                    scene.Update();
                 }
                 catch (Exception e)
                 {
@@ -124,9 +128,14 @@ namespace Fantasy
                 }
                 finally
                 {
-                    Thread.Sleep(1);
+                    if (!sceneThreadSynchronizationContext.HasPending)
+                    {
+                        Thread.Sleep(1);
+                    }
                 }
             }
+
+            bool IsClosed() => cancellationToken.IsCancellationRequested || scene.IsDisposed;
         }
     }
 }

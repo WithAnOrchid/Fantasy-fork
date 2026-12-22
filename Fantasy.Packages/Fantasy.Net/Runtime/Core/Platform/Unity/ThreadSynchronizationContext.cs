@@ -12,7 +12,15 @@ namespace Fantasy
     {
         private Action _actionHandler;
         private readonly ConcurrentQueue<Action> _queue = new();
-        
+
+        /// <summary>
+        /// 是否还有排着没执行的逻辑
+        /// </summary>
+        internal bool HasPending => !_queue.IsEmpty;
+
+        /// <summary>
+        /// 执行到没有排着的逻辑为止。客户端一帧只调用一次，留到下一次调用就是多等一帧。
+        /// </summary>
         public void Update()
         {
             while (_queue.TryDequeue(out _actionHandler))

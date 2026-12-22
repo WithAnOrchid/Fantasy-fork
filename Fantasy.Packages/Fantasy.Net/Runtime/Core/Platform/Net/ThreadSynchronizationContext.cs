@@ -15,12 +15,19 @@ namespace Fantasy;
 public sealed class ThreadSynchronizationContext : SynchronizationContext
 {
     private readonly ConcurrentQueue<Action> _queue = new();
+
     /// <summary>
-    /// 执行当前上下文投递过的逻辑
+    /// 是否还有排着没执行的逻辑
+    /// </summary>
+    internal bool HasPending => !_queue.IsEmpty;
+
+    /// <summary>
+    /// 执行调用这一刻已经排着的逻辑，执行期间新投递的留给下一次调用。
+    /// 所以 Scene 再忙，每一圈也都轮得到定时器和各个 UpdateSystem。
     /// </summary>
     public void Update()
     {
-        while (_queue.TryDequeue(out var actionHandler))
+        for (var remaining = _queue.Count; remaining > 0 && _queue.TryDequeue(out var actionHandler); remaining--)
         {
             try
             {

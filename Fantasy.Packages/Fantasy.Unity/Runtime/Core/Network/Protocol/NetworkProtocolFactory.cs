@@ -25,7 +25,7 @@ namespace Fantasy.Network
             {
                 case NetworkProtocolType.TCP:
                 {
-                    var network = Entity.Create<TCPServerNetwork>(scene, false, false);
+                    var network = Entity.Create<TCPServerNetwork>(scene, false, true);
                     var address = NetworkHelper.ToBindIPEndPoint(bindIp, port);
                     network.Initialize(networkTarget, address);
                     return network;
