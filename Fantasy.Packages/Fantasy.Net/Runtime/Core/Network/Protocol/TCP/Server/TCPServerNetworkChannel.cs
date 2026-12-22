@@ -60,7 +60,7 @@ namespace Fantasy.Network.TCP
         public long PendingSendBytes => _pendingSendBytes;
 
         /// <summary>
-        /// 当前在途与排队待发送的数据包数量。
+        /// 排队待发送的消息条数，加上在途的一次；在途的可能由几条拼成，只算 1。
         /// </summary>
         public int PendingSendCount => _sendBuffers.Count + (_inFlightBytes > 0 ? 1 : 0);
 

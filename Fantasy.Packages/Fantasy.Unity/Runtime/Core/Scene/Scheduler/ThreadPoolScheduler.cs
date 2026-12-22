@@ -149,20 +149,19 @@ namespace Fantasy
                             sceneThreadSynchronizationContext.Update();
                             
                             // Close/Dispose 可能在上面的同步上下文中执行。
-                            if (cancellationToken.IsCancellationRequested || 
-                                scene.IsDisposed ||
-                                _removedScenes.ContainsKey(scene))
+                            if (!IsClosed(scene))
                             {
-                                // 与 MultiThreadScheduler 相同：关闭这一步里新排进来的也执行完。
+                                scene.Update();
+                            }
+
+                            // 与 MultiThreadScheduler 相同：Scene 不论关在上面哪一步，还排着的都执行完。
+                            if (IsClosed(scene))
+                            {
                                 while (sceneThreadSynchronizationContext.HasPending)
                                 {
                                     sceneThreadSynchronizationContext.Update();
                                 }
-
-                                continue;
                             }
-                            
-                            scene.Update();
                         }
                         catch (Exception e)
                         {
@@ -195,6 +194,9 @@ namespace Fantasy
                     Thread.Sleep(10);
                 }
             }
+
+            bool IsClosed(Scene scene) =>
+                cancellationToken.IsCancellationRequested || scene.IsDisposed || _removedScenes.ContainsKey(scene);
         }
     }
 }
