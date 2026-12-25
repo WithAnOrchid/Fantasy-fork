@@ -26,9 +26,12 @@ namespace Fantasy.Network.TCP
 
     public sealed class TCPServerNetwork : ANetwork
     {
+        // 同时挂着这么多个收连接的请求。收下一个连接要等 Scene 转一两圈，Scene 忙时一圈很长，只挂一个的话，一起连上来的人会排很久的队。
+        private const int PendingAcceptCount = 16;
+
         private Random _random;
         private Socket _socket;
-        private SocketAsyncEventArgs _acceptAsync;
+        private readonly SocketAsyncEventArgs[] _acceptArgs = new SocketAsyncEventArgs[PendingAcceptCount];
         private readonly Dictionary<uint, INetworkChannel> _connectionChannel = new Dictionary<uint, INetworkChannel>();
         // 这一圈里有消息要发的通道。
         private readonly List<TCPServerNetworkChannel> _channelsToFlush = new List<TCPServerNetworkChannel>();
@@ -109,7 +112,6 @@ namespace Fantasy.Network.TCP
         {
             base.Initialize(NetworkType.Server, NetworkProtocolType.TCP, networkTarget, false);
             _random = new Random();
-            _acceptAsync = new SocketAsyncEventArgs();
             _socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             _socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
 
@@ -122,8 +124,13 @@ namespace Fantasy.Network.TCP
             _socket.Listen(int.MaxValue);
             _socket.SetSocketBufferToOsLimit();
             Log.Info($"SceneConfigId = {Scene.SceneConfigId} networkTarget = {networkTarget.ToString()} TCPServer Listen {address}");
-            _acceptAsync.Completed += OnCompleted;
-            AcceptAsync();
+
+            for (var i = 0; i < _acceptArgs.Length; i++)
+            {
+                _acceptArgs[i] = new SocketAsyncEventArgs();
+                _acceptArgs[i].Completed += OnCompleted;
+                AcceptAsync(_acceptArgs[i]);
+            }
         }
 
         public override void Dispose()
@@ -144,8 +151,13 @@ namespace Fantasy.Network.TCP
                 _random = null;
                 _socket.Dispose();
                 _socket = null;
-                _acceptAsync.Dispose();
-                _acceptAsync = null;
+
+                foreach (var acceptArgs in _acceptArgs)
+                {
+                    // 监听没开成就销毁时，后面的还没建。
+                    acceptArgs?.Dispose();
+                }
+
                 GC.SuppressFinalize(this);
             }
             catch (Exception e)
@@ -158,16 +170,16 @@ namespace Fantasy.Network.TCP
             }
         }
 
-        private void AcceptAsync()
+        private void AcceptAsync(SocketAsyncEventArgs asyncEventArgs)
         {
-            _acceptAsync.AcceptSocket = null;
+            asyncEventArgs.AcceptSocket = null;
 
-            if (_socket.AcceptAsync(_acceptAsync))
+            if (_socket.AcceptAsync(asyncEventArgs))
             {
                 return;
             }
             
-            OnAcceptComplete(_acceptAsync);
+            OnAcceptComplete(asyncEventArgs);
         }
 
         private void OnAcceptComplete(SocketAsyncEventArgs asyncEventArgs)
@@ -226,7 +238,7 @@ namespace Fantasy.Network.TCP
                     {
                         if (!IsDisposed)
                         {
-                            AcceptAsync();
+                            AcceptAsync(asyncEventArgs);
                         }
                     });
                 }
